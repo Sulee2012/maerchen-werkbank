@@ -1,57 +1,54 @@
 # ============================================================
-# Vorlesezeit-Werkbank v1.1
-# Regie (Audio-Tags) -> KI-Check (Prüfbericht) -> TTS (Emilia)
-# v1.1: groq_chat-Signatur gefixt, dynamische Groq-Modellliste
+# Vorlesezeit-Werkbank v1.2
+# Band-Logik · Diff-Übernahme · Kapitel · manifest.json · Bilder
+# ACHTUNG: Datei besteht aus TEIL 1 + TEIL 2 – erst nach beiden committen!
 # ============================================================
-import io, json, re, time
+import io, json, re, time, difflib, hashlib, zipfile
+from datetime import datetime
 import streamlit as st
 from groq import Groq
 from elevenlabs.client import ElevenLabs
 from pydub import AudioSegment
 from pydub.effects import normalize
+from PIL import Image
 
 st.set_page_config(page_title="Vorlesezeit-Werkbank", page_icon="📖", layout="wide")
 
 # ---------------- Konstanten ----------------
-GROQ_FALLBACK = ["openai/gpt-oss-120b"]
-TTS_MODELS = {
-    "Eleven v3 (expressiv, mit Tags)": "eleven_v3",
-    "Multilingual v2 (stabil, ohne Tags)": "eleven_multilingual_v2",
+BANDEN = {
+    "3-5": {"label": "3–5 Jahre", "range": (3, 5)},
+    "6-8": {"label": "6–8 Jahre", "range": (6, 8)},
+    "8+":  {"label": "ab 8 Jahren", "range": (8, 99)},
 }
+GROQ_FALLBACK = ["openai/gpt-oss-120b"]
+TTS_MODELS = {"Eleven v3 (expressiv, mit Tags)": "eleven_v3",
+              "Multilingual v2 (stabil, ohne Tags)": "eleven_multilingual_v2"}
 ERLAUBTE_TAGS = ["[pause]", "[whispers]", "[excited]", "[sad]", "[angry]",
                  "[laughs]", "[sighs]", "[suspenseful]", "[curious]"]
-
-CHARS_PER_MINUTE = 900   # Deutsch, grobe Schätzung
+TAG_RE = re.compile(r"^\[(?:pause|whispers|excited|sad|angry|laughs|sighs|suspenseful|curious)\]$")
+CHARS_PER_MINUTE = 900
 CHUNK_GROQ = 5000
-CHUNK_TTS  = 2500
+CHUNK_TTS = 2500
+GROQ_EXCLUDE = ["whisper", "tts", "guard", "embed", "distil"]
 
-# ---------------- Clients ----------------
+# ---------------- Clients & Modellliste ----------------
 def get_groq():
     return Groq(api_key=st.secrets["GROQ_API_KEY"])
 
 def get_el():
     return ElevenLabs(api_key=st.secrets["ELEVENLABS_API_KEY"])
 
-# ---------------- Dynamische Groq-Modellliste ----------------
-GROQ_EXCLUDE = ["whisper", "tts", "guard", "embed", "distil"]
-
 @st.cache_data(ttl=600)
 def list_groq_models():
-    """Lädt die aktuell verfügbaren Chat-Modelle aus deinem Groq-Konto."""
     try:
         resp = get_groq().models.list()
         data = getattr(resp, "data", resp)
-        ids = []
-        for m in data:
-            mid = getattr(m, "id", str(m))
-            if not any(x in mid.lower() for x in GROQ_EXCLUDE):
-                ids.append(mid)
-        return sorted(ids)
+        ids = [getattr(m, "id", str(m)) for m in data]
+        return sorted(i for i in ids if not any(x in i.lower() for x in GROQ_EXCLUDE))
     except Exception:
         return []
 
 def pick_default_model(ids):
-    """Bevorzugt starke Allround-Modelle für deutschen Text."""
     prefs = ["llama-3.3-70b", "llama-4-maverick", "llama-4-scout",
              "gpt-oss-120b", "kimi-k2", "llama-4", "gpt-oss"]
     for p in prefs:
@@ -60,12 +57,14 @@ def pick_default_model(ids):
                 return mid
     return ids[0] if ids else "openai/gpt-oss-120b"
 
-# ---------------- Hilfsfunktionen ----------------
+# ---------------- kleine Helfer ----------------
 def est_minutes(text):
     return max(1, round(len(text) / CHARS_PER_MINUTE))
 
+def fmt_dur(sec):
+    return f"{int(sec // 60)}:{int(sec % 60):02d}"
+
 def split_paragraph_chunks(text, max_len):
-    """Teilt Text an Absatz-Grenzen; Notfall: harte Teilung an Satzenden."""
     if len(text) <= max_len:
         return [text]
     paras = [p for p in text.split("\n\n") if p.strip()]
@@ -91,17 +90,17 @@ def split_paragraph_chunks(text, max_len):
             final.append(cur2.strip())
     return final
 
-def extract_json(raw):
-    """JSON aus Modell-Antwort holen – auch mit ```-Fences drumherum."""
-    raw = raw.strip()
-    raw = re.sub(r"^```(json)?\s*|\s*```$", "", raw, flags=re.MULTILINE)
-    m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+def repair_json(raw):
+    s = raw.strip()
+    s = re.sub(r"^```(json)?\s*|\s*```$", "", s, flags=re.MULTILINE)
+    m = re.search(r"\{.*\}", s, flags=re.DOTALL)
     if not m:
         raise ValueError("Kein JSON in der Antwort gefunden.")
-    return json.loads(m.group(0))
+    s = m.group(0)
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    return s
 
 def groq_chat(system, user, model, temperature=0.7, max_tokens=8000):
-    """Ein Groq-Aufruf mit Retry bei Free-Tier-Rate-Limits."""
     client = get_groq()
     last_err = None
     for attempt in range(3):
@@ -117,35 +116,45 @@ def groq_chat(system, user, model, temperature=0.7, max_tokens=8000):
             time.sleep(15 * (attempt + 1))
     raise RuntimeError(f"Groq-Aufruf fehlgeschlagen: {last_err}")
 
-# ---------------- Regie-Pass (Audio-Tags) ----------------
-REGIE_SYSTEM = (
-    "Du bist die Regie einer deutschen Hörbuch-Produktion für kindgerechte Märchen. "
-    "Deine einzige Aufgabe: Füge in den Text Audio-Tags ein, damit die Stimme Ausdruck bekommt.\n"
-    "REGELN:\n"
-    f"- Erlaubte Tags (NUR diese): {', '.join(ERLAUBTE_TAGS)}\n"
-    "- Verändere NIEMALS die Worte des Textes – nur Tags einfügen.\n"
-    "- [pause] sparsam: nach 'Es war einmal', vor Wendepunkten, vor dem Schluss.\n"
-    "- [suspenseful] unmittelbar VOR spannenden Sätzen, [whispers] für Geheimes/Flüstern,\n"
-    "  [excited] für Freude, [sad]/[angry] nur wo die Szene es wirklich trägt,\n"
-    "  [curious] bei Fragen der Figuren, [laughs]/[sighs] nur bei echtem Anlass.\n"
-    "- Nie zwei Tags direkt nebeneinander; Tags immer am Satzanfang oder Satzende.\n"
-    "- Gib NUR den getaggten Text zurück – keine Erklärungen, keine Anführungszeichen drumherum."
-)
+# ---------------- Regie (band-bewusst) ----------------
+def regie_system(band):
+    if band == "3-5":
+        ziel = ("Zielgruppe 3–5 Jahre. Du DARFST einzelne harte Formulierungen kindgerecht weichen "
+                "(Beispiel: 'verschlang sie' -> 'nahm sie mit'). ABER: NUR Formulierung und Schärfe – "
+                "niemals Plot, Figuren oder das Ende ändern. Sehr lange Sätze leicht kürzen. "
+                "Ändere so wenig wie möglich und nur, wo es für kleine Kinder wirklich nötig ist.")
+    elif band == "8+":
+        ziel = ("Zielgruppe ab 8 Jahren. Der Wortlaut bleibt UNVERÄNDERT – du fügst nur Tags ein. "
+                "Spannende Stellen dürfen etwas stärker betont werden.")
+    else:
+        ziel = ("Zielgruppe 6–8 Jahre. Der Wortlaut bleibt HEILIG – verändere NIEMALS ein Wort. "
+                "Du fügst nur Tags ein.")
+    return ("Du bist die Regie einer deutschen Hörbuch-Produktion für kindgerechte Märchen.\n"
+            f"{ziel}\n"
+            "REGELN:\n"
+            f"- Erlaubte Tags (NUR diese): {', '.join(ERLAUBTE_TAGS)}\n"
+            "- [pause] sparsam: nach 'Es war einmal', vor Wendepunkten, vor dem Schluss.\n"
+            "- [suspenseful] unmittelbar VOR spannenden Sätzen, [whispers] für Geheimes,\n"
+            "  [excited] für Freude, [curious] bei Fragen, [laughs]/[sighs] nur bei echtem Anlass.\n"
+            "- Nie zwei Tags direkt nebeneinander; Tags am Satz- oder Absatzanfang.\n"
+            "- Behalte Absätze und '## Kapitel'-Überschriften EXAKT bei.\n"
+            "- Gib NUR den bearbeiteten Text zurück – keine Erklärungen.")
 
-def regie_pass(text, model, progress=None):
+def regie_pass(text, band, model, progress=None):
     chunks = split_paragraph_chunks(text, CHUNK_GROQ)
     out = []
     for i, ch in enumerate(chunks):
-        antwort = groq_chat(REGIE_SYSTEM, ch, model=model, temperature=0.5)
-        antwort = re.sub(r"\[(?!pause|whispers|excited|sad|angry|laughs|sighs|suspenseful|curious)[^\]]{1,30}\]", "", antwort)
+        antwort = groq_chat(regie_system(band), ch, model=model, temperature=0.5)
+        antwort = re.sub(r"\[(?!pause|whispers|excited|sad|angry|laughs|sighs|suspenseful|curious)"
+                         r"[^\]]{1,30}\]", "", antwort)
         out.append(antwort.strip())
         if progress:
-            progress.progress((i + 1) / len(chunks), text=f"Regie-Pass: Chunk {i+1}/{len(chunks)}")
+            progress.progress((i + 1) / len(chunks), text=f"Regie: Chunk {i+1}/{len(chunks)}")
         if i < len(chunks) - 1:
             time.sleep(3)
     return "\n\n".join(out)
 
-# ---------------- KI-Check (Prüfkatalog v1) ----------------
+# ---------------- KI-Check (Prüfkatalog v1, JSON-Zwangsmodus) ----------------
 CHECK_SYSTEM = (
     "Du bist eine deutsche Medienpädagogik-Redaktion und prüfst Märchen-Texte auf Kindsgerechtigkeit. "
     "Nutze diesen Prüfkatalog v1 (Stand 2027, kalibriert an heutigen Kindern):\n"
@@ -155,34 +164,126 @@ CHECK_SYSTEM = (
     "religiöse Bezüge, langer Grusel ohne direkte Auflösung in derselben Szene. (Audio+Schlafenszeit-Kontext beachten!)\n"
     "- Stufe 3: UNAUFGELOESTE Bedrohung, realistische (nicht-märchentypische) Gewalt, "
     "verzweifelte Kinder ohne Trost, verstörende Details. -> nicht für unter 8.\n"
-    "- schlafgeeignet: endet die Geschichte beruhigend und warm? (Für Vorlesezeit am Abend wichtig.)\n"
-    "Antworte AUSSCHLIESSLICH mit JSON in genau diesem Format:\n"
-    '{"kindgerecht": true, "empfohlenes_alter": [4,8], "schlafgeeignet": true, '
-    '"zusammenfassung": "2-3 Sätze in einfachen Worten", '
-    '"szenen": [{"anteil": 0.0-1.0 (Position im Text als Dezimalzahl), "kategorie": "Kurzname", '
-    '"stufe": 1-3, "beschreibung": "was passiert, 1 Satz", "aufgeloest": true/false}], '
-    '"gespraechskarten": ["Frage 1", "Frage 2", "Frage 3"], "fussnote": "leer falls keiner, sonst Hinweis für Eltern"}'
+    "- schlafgeeignet: endet die Geschichte beruhigend und warm?\n\n"
+    "Antworte AUSSCHLIESSLICH mit validem JSON (JSON-Objekt), genau diesem Schema gefüllt mit echten Werten:\n\n"
+    '{"kindgerecht": true, "empfohlenes_alter": [4, 8], "schlafgeeignet": true, '
+    '"zusammenfassung": "Kurzfassung in 2-3 Sätzen in einfachen Worten.", '
+    '"szenen": [{"anteil": 0.35, "kategorie": "Bedrohung", "stufe": 1, '
+    '"beschreibung": "Wolf erschreckt das Kind auf dem Weg.", "aufgeloest": true}], '
+    '"gespraechskarten": ["Frage 1?", "Frage 2?", "Frage 3?"], "fussnote": ""}\n\n'
+    "REGELN: 'anteil' ist EINE Dezimalzahl zwischen 0.0 und 1.0 (Position der Szene im Text). "
+    "'stufe' ist die Zahl 1, 2 oder 3. 'aufgeloest' ist true oder false. "
+    "'fussnote' ist \"\" falls keiner. Keine Kommentare, keine Felder ergänzen, "
+    "kein Text außerhalb des JSON."
 )
 
 def ki_check(text, model):
-    antwort = groq_chat(CHECK_SYSTEM, f"Märchentext:\n\n{text}", model=model,
-                        temperature=0.2, max_tokens=1500)
-    bericht = extract_json(antwort)
-    bericht.setdefault("szenen", [])
-    bericht.setdefault("gespraechskarten", [])
-    return bericht
+    user = f"Märchentext:\n\n{text}"
+    client = get_groq()
+    last_err = None
+    for attempt in range(2):
+        try:
+            r = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "system", "content": CHECK_SYSTEM},
+                          {"role": "user", "content": user}],
+                temperature=0.2, max_tokens=1500,
+                response_format={"type": "json_object"})
+            bericht = json.loads(repair_json(r.choices[0].message.content))
+            bericht.setdefault("szenen", [])
+            bericht.setdefault("gespraechskarten", [])
+            return bericht
+        except Exception as e:
+            last_err = e
+            time.sleep(10)
+    try:
+        antwort = groq_chat(CHECK_SYSTEM, user, model=model, temperature=0.2, max_tokens=1500)
+        bericht = json.loads(repair_json(antwort))
+        bericht.setdefault("szenen", [])
+        bericht.setdefault("gespraechskarten", [])
+        return bericht
+    except Exception as e:
+        raise RuntimeError(f"Check fehlgeschlagen ({last_err}).")
 
-# ---------------- ElevenLabs: Stimmen & Guthaben ----------------
+# ---------------- Diff-Engine (token-basiert, whitespace-erhaltend) ----------------
+def _tokens(text):
+    return re.split(r"(\s+)", text)
+
+def is_pure_tags(s):
+    toks = [t for t in s.split() if t.strip()]
+    return bool(toks) and all(TAG_RE.match(t) for t in toks)
+
+def diff_changes(original, tagged):
+    """Liefert (a, b, ops, changes). changes = veränderte Stellen OHNE reine Tag-Inserts
+    (diese werden automatisch übernommen)."""
+    a, b = _tokens(original), _tokens(tagged)
+    sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
+    ops, changes = [], []
+    for idx, (op, i1, i2, j1, j2) in enumerate(sm.get_opcodes()):
+        ops.append((op, i1, i2, j1, j2))
+        if op == "equal":
+            continue
+        o = "".join(a[i1:i2]).strip()
+        n = "".join(b[j1:j2]).strip()
+        if op == "insert" and is_pure_tags(n):
+            continue
+        changes.append({"idx": idx, "op": op, "orig": o, "neu": n})
+    return a, b, ops, changes
+
+def default_decision(band, change):
+    """3-5: Weich-Vorschläge vorangekreuzt; 6-8/8+: abgekreuzt. Deletes: nie automatisch."""
+    if change["op"] == "delete":
+        return False
+    return band == "3-5"
+
+def build_final(a, b, ops, decisions):
+    out = []
+    for idx, (op, i1, i2, j1, j2) in enumerate(ops):
+        if op == "equal":
+            out.extend(a[i1:i2]); continue
+        if op == "insert":
+            seg = "".join(b[j1:j2])
+            if is_pure_tags(seg) or decisions.get(idx, False):
+                out.extend(b[j1:j2])
+        elif op == "delete":
+            if not decisions.get(idx, False):
+                out.extend(a[i1:i2])
+        elif op == "replace":
+            out.extend(b[j1:j2] if decisions.get(idx, False) else a[i1:i2])
+    text = "".join(out)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()
+
+# ---------------- Kapitel ----------------
+def split_chapters(text):
+    """'## Titel'-Zeilen trennen Kapitel. Ohne Überschriften = ein Kapitel."""
+    parts = re.split(r"^#{1,3}\s+(.+?)\s*$", text, flags=re.M)
+    if len(parts) == 1:
+        body = text.strip()
+        return [("Gesamte Geschichte", body)] if body else []
+    pre = parts[0].strip()
+    out = []
+    for i in range(1, len(parts), 2):
+        titel = parts[i].strip()
+        body = parts[i + 1].strip() if i + 1 < len(parts) else ""
+        out.append([titel, body])
+    if pre and out:
+        out[0][1] = (pre + "\n\n" + out[0][1]).strip()
+    return [(t, b) for t, b in out if b]
+
+# ---------------- Bilder ----------------
+def compress_image(data, max_w=1200, q=85):
+    img = Image.open(io.BytesIO(data)).convert("RGB")
+    if img.width > max_w:
+        img = img.resize((max_w, max(1, int(img.height * max_w / img.width))))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=q, optimize=True)
+    return out.getvalue()
+
+# ---------------- ElevenLabs ----------------
 def list_voices():
     resp = get_el().voices.get_all()
     voices = getattr(resp, "voices", resp)
     return sorted([(v.name, v.voice_id) for v in voices])
-
-def default_voice_id(voices):
-    for name, vid in voices:
-        if "emilia" in name.lower():
-            return vid
-    return voices[0][1] if voices else None
 
 def credits_info():
     try:
@@ -191,7 +292,6 @@ def credits_info():
     except Exception:
         return None, None
 
-# ---------------- TTS + Audio-Verarbeitung ----------------
 def tts_chunk(voice_id, model_id, text):
     result = get_el().text_to_speech.convert(
         voice_id=voice_id, model_id=model_id, text=text,
@@ -200,39 +300,109 @@ def tts_chunk(voice_id, model_id, text):
         return result
     return b"".join(result)
 
-def generate_audio(voice_id, model_id, tagged_text, fmt="mp3", progress=None):
-    chunks = split_paragraph_chunks(tagged_text, CHUNK_TTS)
-    segs, silence = [], AudioSegment.silent(duration=300)
-    for i, ch in enumerate(chunks):
+def _join(segs, silence_ms):
+    out, sil = segs[0], AudioSegment.silent(duration=silence_ms)
+    for s in segs[1:]:
+        out = out + sil + s
+    return out
+
+def generate_chapter(voice_id, model_id, ch_text):
+    chunks = split_paragraph_chunks(ch_text, CHUNK_TTS)
+    segs = []
+    for ch in chunks:
+        data = None
         for attempt in range(3):
             try:
                 data = tts_chunk(voice_id, model_id, ch)
                 break
-            except Exception as e:
+            except Exception:
                 if attempt == 2:
-                    raise RuntimeError(f"TTS fehlgeschlagen (Chunk {i+1}): {e}")
+                    raise
                 time.sleep(20 * (attempt + 1))
         segs.append(AudioSegment.from_file(io.BytesIO(data), format="mp3"))
+        time.sleep(1.2)
+    full = segs[0] if len(segs) == 1 else _join(segs, 300)
+    return normalize(full.set_channels(1))
+
+def generate_all(voice_id, model_id, chapters, fmt="mp3", progress=None):
+    """Erzeugt je Kapitel eine Datei + die Gesamt-Datei. Rückgabe:
+    (chapter_files=[(name, bytes)], full_bytes, durations=[sek])"""
+    chapter_segs, total = [], len(chapters)
+    for i, (titel, body) in enumerate(chapters):
+        seg = generate_chapter(voice_id, model_id, body)
+        chapter_segs.append(seg)
         if progress:
-            progress.progress((i + 1) / len(chunks), text=f"TTS: Chunk {i+1}/{len(chunks)}")
-        if i < len(chunks) - 1:
-            time.sleep(1.5)
-    full = segs[0]
-    for s in segs[1:]:
-        full += silence + s
-    full = normalize(full.set_channels(1))
-    out = io.BytesIO()
-    if fmt == "m4a":
-        full.export(out, format="ipod", bitrate="64k")
-    else:
-        full.export(out, format="mp3", bitrate="96k")
-    return out.getvalue()
+            progress.progress((i + 1) / total, text=f"Kapitel {i+1}/{total}: {titel[:40]}")
+    merged = chapter_segs[0] if len(chapter_segs) == 1 else _join(chapter_segs, 800)
+
+    def export(seg):
+        b = io.BytesIO()
+        if fmt == "m4a":
+            seg.export(b, format="ipod", bitrate="64k")
+        else:
+            seg.export(b, format="mp3", bitrate="96k")
+        return b.getvalue()
+
+    chapter_files = [(f"kapitel_{i+1:02d}.mp3", export(s)) for i, s in enumerate(chapter_segs)]
+    full_name = f"gesamt_{fmt}"
+    durations = [len(s) / 1000 for s in chapter_segs]
+    return chapter_files, export(merged), full_name, durations
+
+# ---------------- Manifest & ZIP ----------------
+def build_manifest(titel, band, bericht, chapters, chapter_files, full_name,
+                   durations, images):
+    slug = re.sub(r"[^\w-]", "", (titel or "maerchen").lower().strip().replace(" ", "_"))[:40] or "maerchen"
+    return {
+        "schema": "vorlesezeit/v1",
+        "id": f"{slug}_{datetime.now().strftime('%Y%m%d')}",
+        "titel": titel or "Ohne Titel",
+        "band": band,
+        "empfohlenes_alter": (bericht or {}).get("empfohlenes_alter",
+                                                 list(BANDEN[band]["range"])),
+        "schlafgeeignet": (bericht or {}).get("schlafgeeignet", True),
+        "zusammenfassung": (bericht or {}).get("zusammenfassung", ""),
+        "gespraechskarten": (bericht or {}).get("gespraechskarten", []),
+        "fussnote": (bericht or {}).get("fussnote", ""),
+        "dauer_min": round(sum(durations) / 60, 1),
+        "kapitel": [{"nr": i + 1, "titel": chapters[i][0],
+                     "datei": f"audio/{chapter_files[i][0]}",
+                     "sekunden": int(durations[i])}
+                    for i in range(min(len(chapters), len(chapter_files)))],
+        "audio_gesamt": f"audio/{full_name}",
+        "bilder": [{"datei": f"bilder/{n}"} for n, _ in images],
+        "erstellt": datetime.now().isoformat(timespec="seconds"),
+    }
+
+def build_zip(manifest, chapter_files, images, full_name, full_bytes):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        z.writestr(f"audio/{full_name}", full_bytes)
+        for n, data in chapter_files:
+            z.writestr(f"audio/{n}", data)
+        for n, data in images:
+            z.writestr(f"bilder/{n}", data)
+    return buf.getvalue()
+    # ============================================================
+# TEIL 2/2 – UI der Vorlesezeit-Werkbank v1.2
+# ============================================================
 
 # ---------------- Session-State ----------------
-for key, default in {"text_raw": "", "tagged": "", "bericht": None,
-                     "audio": None, "mime": "audio/mpeg"}.items():
+for key, default in {"text_raw": "", "titel": "", "band": "6-8",
+                     "band_at_regie": None, "regie_sig": None, "tagged": "",
+                     "diff": None, "text_final": "", "check_sig": None,
+                     "bericht": None, "images": [], "img_sig": None,
+                     "audio_chapters": None, "full_audio": None,
+                     "full_name": None, "durations": None,
+                     "manifest": None, "zip_bytes": None}.items():
     if key not in st.session_state:
         st.session_state[key] = default
+
+BAND_HINTS = {
+    "3-5": "Weichung erwartet: Wort-Änderungen der Regie sind vorangekreuzt – du entscheidest pro Stelle.",
+    "6-8": "Wortlaut heilig: nur Tags. Unerwartete Wort-Änderungen erscheinen abgekreuzt (mit Warnung).",
+    "8+":  "Wortlaut heilig, mehr Spannung erlaubt: nur Tags.",
+}
 
 # ---------------- Sidebar ----------------
 with st.sidebar:
@@ -248,8 +418,8 @@ with st.sidebar:
         st.warning("Modellliste nicht ladbar – Fallback aktiv. Prüfe GROQ_API_KEY.")
     tts_model_name = st.selectbox("TTS-Modell", list(TTS_MODELS.keys()))
     tts_model = TTS_MODELS[tts_model_name]
-    export_fmt = st.radio("Exportformat", ["mp3", "m4a"],
-                          help="mp3 = kompatibel · m4a = kleiner")
+    export_fmt = st.radio("Exportformat (Gesamtaudio)", ["mp3", "m4a"],
+                          help="mp3 = kompatibel · m4a = kleiner (Kapitel immer mp3)")
     st.divider()
     try:
         voices = list_voices()
@@ -258,60 +428,160 @@ with st.sidebar:
         voice_id = dict(voices)[picked]
         used, limit = credits_info()
         if limit:
-            st.caption(f"Zeichen: {used:,} / {limit:,} (restlich: {limit-used:,})")
+            st.caption(f"Zeichen: {used:,} / {limit:,} (restlich: {limit - used:,})")
     except Exception as e:
         voices, voice_id, used, limit = [], None, 0, None
         st.error(f"ElevenLabs-Verbindung prüfen: {e}")
+    st.caption("📖 Vorlesezeit-Werkbank · Mensch + KI · Keys bleiben in den Secrets")
 
 # ---------------- Hauptbereich ----------------
-st.title("📖 Vorlesezeit-Werkbank v1.1")
-st.caption("Text → Regie-Tags → KI-Check → fertige MP3/M4A für Prototyp & R2")
+st.title("📖 Vorlesezeit-Werkbank v1.2")
+st.caption("Upload → Band → Regie → Diff-Entscheidung → Check → Kapitel-Audio → manifest.json")
 
-st.subheader("1 · Geschichte")
+# ---------------- 1 · Geschichte & Band ----------------
+st.subheader("1 · Geschichte & Ziel-Alter")
 titel = st.text_input("Titel", key="titel")
-datei = st.file_uploader("…oder .txt hochladen", type=["txt"])
+datei = st.file_uploader("…oder .txt hochladen (Absätze mit Leerzeilen · Kapitel optional als '## Überschrift')",
+                         type=["txt"], key="story_file")
 if datei is not None:
     st.session_state.text_raw = datei.getvalue().decode("utf-8")
-st.session_state.text_raw = st.text_area(
-    "Märchentext (Absätze mit Leerzeilen trennen)",
-    value=st.session_state.text_raw, height=260)
+st.session_state.text_raw = st.text_area("Märchentext", value=st.session_state.text_raw,
+                                         height=220)
+band = st.radio("🎯 Ziel-Alter (steuert Regie & Check)", options=list(BANDEN.keys()),
+                format_func=lambda k: BANDEN[k]["label"], key="band", horizontal=True)
+st.caption(BAND_HINTS[band])
 if st.session_state.text_raw:
     st.caption(f"{len(st.session_state.text_raw):,} Zeichen · geschätzte Länge: "
                f"~{est_minutes(st.session_state.text_raw)} Min")
 
-st.subheader("2 · Regie-Pass (Audio-Tags)")
+# ---------------- 2 · Regie ----------------
+st.subheader("2 · Regie-Pass (Audio-Tags" + (", Weichung" if band == "3-5" else "") + ")")
+if st.session_state.get("band_at_regie") and st.session_state["band_at_regie"] != band \
+        and st.session_state.get("tagged"):
+    st.warning("Band wurde nach der Regie geändert – bitte die Regie neu laufen lassen.")
+if st.session_state.get("regie_sig") and \
+        st.session_state["regie_sig"] != hashlib.sha256(st.session_state.text_raw.encode()).hexdigest():
+    st.warning("Der Text wurde seit der Regie geändert – bitte die Regie neu laufen lassen.")
 if st.button("🎬 Regie laufen lassen", disabled=not st.session_state.text_raw):
     p = st.progress(0.0)
     try:
-        st.session_state.tagged = regie_pass(st.session_state.text_raw, groq_model, p)
-        st.success("Regie-Pass fertig – unten prüfen/anpassen und weiter zu Schritt 3.")
+        st.session_state.tagged = regie_pass(st.session_state.text_raw, band, groq_model, p)
+        st.session_state.band_at_regie = band
+        st.session_state.regie_sig = hashlib.sha256(
+            st.session_state.text_raw.encode()).hexdigest()
+        a, b, ops, changes = diff_changes(st.session_state.text_raw, st.session_state.tagged)
+        st.session_state.diff = {"a": a, "b": b, "ops": ops, "changes": changes}
+        st.session_state.decisions = {c["idx"]: default_decision(band, c) for c in changes}
+        st.session_state.text_final = ""
+        st.session_state.bericht = None
+        st.session_state.audio_chapters = None
+        st.session_state.full_audio = None
+        st.success("Regie fertig – jetzt Schritt 3.")
     except Exception as e:
         st.error(str(e))
-if st.session_state.tagged:
-    st.session_state.tagged = st.text_area(
-        "Getaggter Text (manuell korrigierbar!)",
-        value=st.session_state.tagged, height=300)
-    st.caption(f"{len(st.session_state.tagged):,} Zeichen – Credits werden hierfür gebraucht.")
 
-st.subheader("3 · KI-Check (Kindsgerechtigkeit, Prüfkatalog v1)")
-if st.button("🛡️ Prüfen", disabled=not st.session_state.text_raw):
+tagged = st.session_state.get("tagged", "")
+if tagged:
+    with st.expander("📚 Getaggter Text ansehen"):
+        st.code(tagged)
+
+# ---------------- 3 · Änderungen prüfen ----------------
+st.subheader("3 · Änderungen prüfen (Weichung / Original)")
+changes = (st.session_state.get("diff") or {}).get("changes", [])
+if not tagged:
+    st.caption("Nach dem Regie-Pass erscheinen hier die Wort-Änderungen zur Entscheidung.")
+elif not changes:
+    st.success("Nur Tags ergänzt – der Wortlaut ist unverändert. ✅ Keine Entscheidungen nötig.")
+else:
+    if band != "3-5":
+        st.warning("⚠️ Die Regie hätte bei diesem Band KEINE Wort-Änderungen machen dürfen. "
+                   "Prüfe jede Stelle – Standard ist abgekreuzt (Original bleibt).")
+    st.caption(f"{len(changes)} Wort-Änderungen gefunden. Häkchen = Vorschlag übernehmen, "
+               "kein Häkchen = Original behalten.")
+    cA, cB = st.columns(2)
+    if cA.button("✅ Alle Vorschläge übernehmen"):
+        for c in changes:
+            st.session_state[f"chg_{c['idx']}"] = True
+    if cB.button("↩️ Alle verwerfen (Original behalten)"):
+        for c in changes:
+            st.session_state[f"chg_{c['idx']}"] = False
+    for c in changes:
+        key = f"chg_{c['idx']}"
+        if key not in st.session_state:
+            st.session_state[key] = default_decision(band, c)
+        if c["op"] == "delete":
+            desc = f"✂️ Entfernen: „{c['orig'][:60]}“"
+        else:
+            desc = f"„{c['orig'][:60]}“ → „{c['neu'][:70]}“"
+        st.checkbox(desc, key=key)
+    if band == "3-5":
+        behalten = [c for c in changes if not st.session_state.get(f"chg_{c['idx']}", False)]
+        if behalten:
+            st.info(f"ℹ️ Du behältst den Original-Wortlaut an {len(behalten)} Stelle(n). "
+                    "Schritt 4 zeigt dir, ob das Alter noch zum Band 3–5 passt.")
+    if st.button("✅ Finalisieren (Text festsetzen)", type="primary"):
+        decisions = {c["idx"]: st.session_state.get(f"chg_{c['idx']}", False) for c in changes}
+        d = st.session_state.diff
+        st.session_state.text_final = build_final(d["a"], d["b"], d["ops"], decisions)
+        st.session_state.bericht = None
+        st.session_state.check_sig = None
+        st.session_state.audio_chapters = None
+        st.session_state.full_audio = None
+        st.success("Finaler Text steht – Schritt 4 kann auf IHM prüfen.")
+
+# ---------------- 3b · Finaler Text ----------------
+text_final = st.session_state.get("text_final", "")
+if text_final:
+    st.subheader("3b · Finaler Text (editierbar)")
+    st.session_state.text_final = st.text_area("Finaler Text", value=text_final,
+                                               height=280, label_visibility="collapsed")
+    text_final = st.session_state.text_final
+    st.caption(f"{len(text_final):,} Zeichen · ~{est_minutes(text_final)} Min · "
+               "Was du hier änderst, nutzen Check und TTS (der Check warnt, wenn er veraltet ist).")
+
+# ---------------- 4 · KI-Check ----------------
+st.subheader("4 · KI-Check (auf finaler Fassung)")
+if st.button("🛡️ Prüfen", disabled=not text_final):
     with st.spinner("Redaktion liest …"):
         try:
-            st.session_state.bericht = ki_check(st.session_state.text_raw, groq_model)
+            st.session_state.bericht = ki_check(text_final, groq_model)
+            st.session_state.check_sig = hashlib.sha256(text_final.encode()).hexdigest()
         except Exception as e:
             st.error(f"Check fehlgeschlagen: {e}")
-b = st.session_state.bericht
+
+b = st.session_state.get("bericht")
 if b:
+    if st.session_state.get("check_sig") != \
+            hashlib.sha256(text_final.encode()).hexdigest():
+        st.warning("⚠️ Dieser Bericht stammt von einem früheren Textstand – bitte neu prüfen.")
+    band_range = BANDEN[band]["range"]
+    rec = b.get("empfohlenes_alter", list(band_range))
+    try:
+        rec = [int(x) for x in rec]
+    except Exception:
+        rec = list(band_range)
+    if rec[0] > band_range[1]:
+        if band == "3-5":
+            st.warning(f"⚠️ **Achtung:** Der Check stuft die aktuelle Fassung als ab **{rec[0]}** "
+                       "ein – dein Band (3–5) ist unterschritten. Empfehlung: Weich-Vorschläge "
+                       "in Schritt 3 übernehmen und neu prüfen, oder das Ziel-Alter hochsetzen.")
+        else:
+            st.warning(f"⚠️ **Achtung:** Check empfiehlt ab {rec[0]} – dein Band "
+                       f"({BANDEN[band]['label']}) ist unterschritten. Text prüfen oder Band anpassen.")
+    elif rec[1] < band_range[0]:
+        st.info(f"ℹ️ Der Check hält die Fassung für jünger geeignet (bis {rec[1]}) – "
+                f"dein Band ({BANDEN[band]['label']}) ist konservativ. Völlig okay.")
+    else:
+        st.success(f"✅ Check und Band passen: gewählt {BANDEN[band]['label']}, "
+                   f"empfohlen {rec[0]}–{rec[1]}.")
     ok = b.get("kindgerecht", False)
-    alt = b.get("empfohlenes_alter", ["?", "?"])
     st.markdown(f"**Prüfergebnis:** {'🟢 kindgerecht' if ok else '🔴 bedenken'} · "
-                f"empfohlen {alt[0]}–{alt[1]} Jahre · "
                 f"schlafgeeignet: {'ja ✅' if b.get('schlafgeeignet') else 'nein ⚠️'}")
     st.info(b.get("zusammenfassung", ""))
     if b.get("szenen"):
         st.markdown("**Markierte Szenen** (Minuten = Anteil × geschätzte Länge):")
         for s in b["szenen"]:
-            min_pos = round(s.get("anteil", 0) * est_minutes(st.session_state.text_raw))
+            min_pos = round(s.get("anteil", 0) * est_minutes(text_final))
             icon = {1: "🟡", 2: "🟠", 3: "🔴"}.get(s.get("stufe", 1), "⚪")
             aufg = "aufgelöst ✅" if s.get("aufgeloest") else "**UNAUFGELOST** ⚠️"
             st.markdown(f"- {icon} ab ~Min {min_pos}: **{s.get('kategorie','?')}** "
@@ -321,32 +591,85 @@ if b:
     if b.get("fussnote"):
         st.warning(f"Fußnote: {b['fussnote']}")
 
-st.subheader("4 · TTS erzeugen")
-if st.button("🎙️ Stimme generieren", disabled=(not st.session_state.tagged or not voice_id)):
-    laenge = len(st.session_state.tagged)
-    if limit and laenge > (limit - used):
-        st.error(f"Nicht genug Zeichen übrig: {laenge:,} gebraucht, {limit-used:,} übrig. "
-                 f"Kleiner Text testen, morgen weiter oder Modell-Upgrade.")
-    else:
-        p = st.progress(0.0)
-        try:
-            st.session_state.audio = generate_audio(
-                voice_id, tts_model, st.session_state.tagged, export_fmt, p)
-            st.session_state.mime = "audio/mp4" if export_fmt == "m4a" else "audio/mpeg"
-            st.success("Fertig! Unten anhören & herunterladen.")
-        except Exception as e:
-            st.error(str(e))
-if st.session_state.audio:
-    st.audio(st.session_state.audio, format=st.session_state.mime)
-    ext = "m4a" if export_fmt == "m4a" else "mp3"
-    fname = re.sub(r"[^\w\- ]", "", (titel or "maerchen")).strip() or "maerchen"
-    st.download_button(f"⬇️ {fname}.{ext} speichern", st.session_state.audio,
-                       file_name=f"{fname}.{ext}")
+# ---------------- 5 · Bilder ----------------
+st.subheader("5 · Bilder (optional)")
+imgs_up = st.file_uploader("Bilder (JPEG/PNG/WebP) – Reihenfolge = Reihenfolge im Text",
+                           type=["jpg", "jpeg", "png", "webp"],
+                           accept_multiple_files=True, key="bilder_up")
+img_sig = tuple((f.name, f.size) for f in (imgs_up or []))
+if img_sig != st.session_state.get("img_sig"):
+    st.session_state.images = [(f.name.lower(), compress_image(f.getvalue()))
+                               for f in (imgs_up or [])]
+    st.session_state.img_sig = img_sig
+if st.session_state.images:
+    kb = sum(len(d) for _, d in st.session_state.images) // 1024
+    st.caption(f"{len(st.session_state.images)} Bild(er) aktiv, automatisch komprimiert "
+               f"(~{kb} KB gesamt).")
 
+# ---------------- 6 · TTS ----------------
+st.subheader("6 · TTS erzeugen")
+if st.button("🎙️ Kapitel & Gesamtaudio generieren",
+             disabled=(not text_final or not voice_id), type="primary"):
+    chars_final = len(text_final)
+    if limit and chars_final > (limit - used):
+        st.error(f"Nicht genug Zeichen übrig: {chars_final:,} gebraucht, "
+                 f"{limit - used:,} übrig. Kleiner Text testen oder später weiter.")
+    else:
+        chapters = split_chapters(text_final)
+        if not chapters:
+            st.error("Text konnte nicht in Kapitel zerlegt werden.")
+        else:
+            p = st.progress(0.0)
+            try:
+                chapter_files, full, full_name, durations = generate_all(
+                    voice_id, tts_model, chapters, export_fmt, p)
+                manifest = build_manifest(titel, band, st.session_state.get("bericht"),
+                                          chapters, chapter_files, full_name, durations,
+                                          st.session_state.get("images", []))
+                zipb = build_zip(manifest, chapter_files,
+                                 st.session_state.get("images", []), full_name, full)
+                st.session_state.audio_chapters = chapter_files
+                st.session_state.full_audio = full
+                st.session_state.full_name = full_name
+                st.session_state.durations = durations
+                st.session_state.manifest = manifest
+                st.session_state.zip_bytes = zipb
+                st.success(f"Fertig! {len(chapters)} Kapitel · Gesamtdauer ~{fmt_dur(sum(durations))}")
+            except Exception as e:
+                st.error(str(e))
+
+full_audio = st.session_state.get("full_audio")
+if full_audio:
+    st.audio(full_audio, format="audio/mp4" if export_fmt == "m4a" else "audio/mpeg")
+    manifest = st.session_state.get("manifest") or {}
+    if manifest.get("kapitel"):
+        st.markdown("**Kapitel:** " + " · ".join(
+            f"{c['nr']}. {c['titel']} ({fmt_dur(c['sekunden'])})" for c in manifest["kapitel"]))
+    fname_base = re.sub(r"[^\w\- ]", "", (titel or "maerchen")).strip() or "maerchen"
+    ext = "m4a" if export_fmt == "m4a" else "mp3"
+    c1, c2, c3 = st.columns(3)
+    c1.download_button(f"⬇️ {fname_base}.{ext}", full_audio,
+                       file_name=f"{fname_base}.{ext}",
+                       key=f"dl_full_{ext}")
+    c2.download_button("⬇️ manifest.json",
+                       json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
+                       file_name="manifest.json", mime="application/json",
+                       key="dl_manifest")
+    c3.download_button(f"⬇️ {fname_base}_paket.zip", st.session_state.get("zip_bytes"),
+                       file_name=f"{fname_base}_paket.zip", mime="application/zip",
+                       key="dl_zip")
+    with st.expander("⬇️ Einzelkapitel herunterladen"):
+        for n, data in st.session_state.get("audio_chapters", []):
+            st.download_button(f"⬇️ {n}", data, file_name=n, key=f"dl_{n}")
+    st.caption("📦 Das ZIP enthält manifest.json + audio/ + bilder/ – exakt die Struktur "
+               "für R2 und die App. Herunterladen, bevor du die Seite schließt!")
+
+# ---------------- Reset ----------------
 if st.button("🗑️ Alles zurücksetzen"):
-    st.session_state.text_raw = ""
-    st.session_state.tagged = ""
-    st.session_state.bericht = None
-    st.session_state.audio = None
-    st.session_state.mime = "audio/mpeg"
+    for k in ["text_raw", "titel", "band_at_regie", "regie_sig", "tagged", "diff",
+              "text_final", "check_sig", "bericht", "images", "img_sig",
+              "audio_chapters", "full_audio", "full_name", "durations",
+              "manifest", "zip_bytes"]:
+        st.session_state.pop(k, None)
+    st.session_state.band = "6-8"
     st.rerun()
