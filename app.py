@@ -1,7 +1,7 @@
 # ============================================================
-# Vorlesezeit-Werkbank v1.0
+# Vorlesezeit-Werkbank v1.1
 # Regie (Audio-Tags) -> KI-Check (Prüfbericht) -> TTS (Emilia)
-# Keys liegen ausschließlich in Streamlit-Secrets, nie im Code!
+# v1.1: groq_chat-Signatur gefixt, dynamische Groq-Modellliste
 # ============================================================
 import io, json, re, time
 import streamlit as st
@@ -13,19 +13,17 @@ from pydub.effects import normalize
 st.set_page_config(page_title="Vorlesezeit-Werkbank", page_icon="📖", layout="wide")
 
 # ---------------- Konstanten ----------------
-GROQ_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"]
+GROQ_FALLBACK = ["openai/gpt-oss-120b"]
 TTS_MODELS = {
     "Eleven v3 (expressiv, mit Tags)": "eleven_v3",
     "Multilingual v2 (stabil, ohne Tags)": "eleven_multilingual_v2",
 }
-# Nur dokumentierte v3-Tags verwenden – unbekannte Tags könnten Probleme machen
 ERLAUBTE_TAGS = ["[pause]", "[whispers]", "[excited]", "[sad]", "[angry]",
                  "[laughs]", "[sighs]", "[suspenseful]", "[curious]"]
 
-# grobe Schätzung: Deutsch ~900 Zeichen pro gesprochener Minute
-CHARS_PER_MINUTE = 900
-CHUNK_GROQ = 5000   # Zeichen pro Regie-Anfrage (Free-Tier-freundlich)
-CHUNK_TTS  = 2500   # Zeichen pro TTS-Anfrage
+CHARS_PER_MINUTE = 900   # Deutsch, grobe Schätzung
+CHUNK_GROQ = 5000
+CHUNK_TTS  = 2500
 
 # ---------------- Clients ----------------
 def get_groq():
@@ -33,8 +31,9 @@ def get_groq():
 
 def get_el():
     return ElevenLabs(api_key=st.secrets["ELEVENLABS_API_KEY"])
+
 # ---------------- Dynamische Groq-Modellliste ----------------
-GROQ_EXCLUDE = ["whisper", "tts", "guard", "embed", "distil"]  # keine Chat-Modelle
+GROQ_EXCLUDE = ["whisper", "tts", "guard", "embed", "distil"]
 
 @st.cache_data(ttl=600)
 def list_groq_models():
@@ -59,7 +58,8 @@ def pick_default_model(ids):
         for mid in ids:
             if p in mid.lower():
                 return mid
-    return ids[0] if ids else "openai/gpt-oss-120b"with st.sidebar:
+    return ids[0] if ids else "openai/gpt-oss-120b"
+
 # ---------------- Hilfsfunktionen ----------------
 def est_minutes(text):
     return max(1, round(len(text) / CHARS_PER_MINUTE))
@@ -91,6 +91,15 @@ def split_paragraph_chunks(text, max_len):
             final.append(cur2.strip())
     return final
 
+def extract_json(raw):
+    """JSON aus Modell-Antwort holen – auch mit ```-Fences drumherum."""
+    raw = raw.strip()
+    raw = re.sub(r"^```(json)?\s*|\s*```$", "", raw, flags=re.MULTILINE)
+    m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+    if not m:
+        raise ValueError("Kein JSON in der Antwort gefunden.")
+    return json.loads(m.group(0))
+
 def groq_chat(system, user, model, temperature=0.7, max_tokens=8000):
     """Ein Groq-Aufruf mit Retry bei Free-Tier-Rate-Limits."""
     client = get_groq()
@@ -105,17 +114,8 @@ def groq_chat(system, user, model, temperature=0.7, max_tokens=8000):
             return r.choices[0].message.content
         except Exception as e:
             last_err = e
-            time.sleep(15 * (attempt + 1))   # 15s, 30s warten
+            time.sleep(15 * (attempt + 1))
     raise RuntimeError(f"Groq-Aufruf fehlgeschlagen: {last_err}")
-
-def extract_json(raw):
-    """JSON aus Modell-Antwort holen – auch mit ```-Fences drumherum."""
-    raw = raw.strip()
-    raw = re.sub(r"^```(json)?\s*|\s*```$", "", raw, flags=re.MULTILINE)
-    m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
-    if not m:
-        raise ValueError("Kein JSON in der Antwort gefunden.")
-    return json.loads(m.group(0))
 
 # ---------------- Regie-Pass (Audio-Tags) ----------------
 REGIE_SYSTEM = (
@@ -137,13 +137,12 @@ def regie_pass(text, model, progress=None):
     out = []
     for i, ch in enumerate(chunks):
         antwort = groq_chat(REGIE_SYSTEM, ch, model=model, temperature=0.5)
-        # Sicherheitsnetz: Tags rausfiltern, die nicht erlaubt sind
         antwort = re.sub(r"\[(?!pause|whispers|excited|sad|angry|laughs|sighs|suspenseful|curious)[^\]]{1,30}\]", "", antwort)
         out.append(antwort.strip())
         if progress:
             progress.progress((i + 1) / len(chunks), text=f"Regie-Pass: Chunk {i+1}/{len(chunks)}")
         if i < len(chunks) - 1:
-            time.sleep(3)   # Free-Tier schonen
+            time.sleep(3)
     return "\n\n".join(out)
 
 # ---------------- KI-Check (Prüfkatalog v1) ----------------
@@ -172,45 +171,36 @@ def ki_check(text, model):
     bericht.setdefault("szenen", [])
     bericht.setdefault("gespraechskarten", [])
     return bericht
-  # ---------------- ElevenLabs: Stimmen & Guthaben ----------------
+
+# ---------------- ElevenLabs: Stimmen & Guthaben ----------------
 def list_voices():
-    """Liefert [(name, voice_id), ...] – nutzt 'Stimmen: Gelesen'."""
     resp = get_el().voices.get_all()
     voices = getattr(resp, "voices", resp)
     return sorted([(v.name, v.voice_id) for v in voices])
 
 def default_voice_id(voices):
-    """Emilia bevorzugen, sonst erste weiblich klingende / erste überhaupt."""
     for name, vid in voices:
         if "emilia" in name.lower():
             return vid
     return voices[0][1] if voices else None
 
 def credits_info():
-    """Zeichen-Verbrauch – nutzt 'Benutzer: Gelesen'."""
     try:
         sub = get_el().user.get_subscription()
-        used = getattr(sub, "character_count", 0)
-        limit = getattr(sub, "character_limit", 0)
-        return used, limit
+        return getattr(sub, "character_count", 0), getattr(sub, "character_limit", 0)
     except Exception:
         return None, None
 
 # ---------------- TTS + Audio-Verarbeitung ----------------
 def tts_chunk(voice_id, model_id, text):
-    """Eine TTS-Anfrage -> MP3-Bytes. Nutzt 'Text zu Sprache: Zugriff'."""
     result = get_el().text_to_speech.convert(
         voice_id=voice_id, model_id=model_id, text=text,
         output_format="mp3_44100_128")
     if isinstance(result, bytes):
         return result
-    return b"".join(result)   # SDK liefert teils einen Iterator
+    return b"".join(result)
 
 def generate_audio(voice_id, model_id, tagged_text, fmt="mp3", progress=None):
-    """
-    Alle Chunks generieren -> mit kurzer Pause zusammenfügen ->
-    Mono + Loudness-Normalisierung -> kompaktes Exportformat.
-    """
     chunks = split_paragraph_chunks(tagged_text, CHUNK_TTS)
     segs, silence = [], AudioSegment.silent(duration=300)
     for i, ch in enumerate(chunks):
@@ -226,20 +216,19 @@ def generate_audio(voice_id, model_id, tagged_text, fmt="mp3", progress=None):
         if progress:
             progress.progress((i + 1) / len(chunks), text=f"TTS: Chunk {i+1}/{len(chunks)}")
         if i < len(chunks) - 1:
-            time.sleep(1.5)   # Rate-Limits schonen
+            time.sleep(1.5)
     full = segs[0]
     for s in segs[1:]:
         full += silence + s
-    full = normalize(full.set_channels(1))     # Mono, gleiche Lautstärke
+    full = normalize(full.set_channels(1))
     out = io.BytesIO()
     if fmt == "m4a":
-        full.export(out, format="ipod", bitrate="64k")   # klein (~0,5 MB/Min)
-        mime = "audio/mp4"
+        full.export(out, format="ipod", bitrate="64k")
     else:
-        full.export(out, format="mp3", bitrate="96k")    # kompatibel
-        mime = "audio/mpeg"
-    return out.getvalue(), mime
-  # ---------------- Session-State ----------------
+        full.export(out, format="mp3", bitrate="96k")
+    return out.getvalue()
+
+# ---------------- Session-State ----------------
 for key, default in {"text_raw": "", "tagged": "", "bericht": None,
                      "audio": None, "mime": "audio/mpeg"}.items():
     if key not in st.session_state:
@@ -255,8 +244,7 @@ with st.sidebar:
         groq_model = st.selectbox("Groq-Modell (Autor/Regie/Check)", order,
                                   help="Automatisch aus deinem Groq-Konto geladen")
     else:
-        groq_model = st.selectbox("Groq-Modell (Autor/Regie/Check)",
-                                  ["openai/gpt-oss-120b"])
+        groq_model = st.selectbox("Groq-Modell (Autor/Regie/Check)", GROQ_FALLBACK)
         st.warning("Modellliste nicht ladbar – Fallback aktiv. Prüfe GROQ_API_KEY.")
     tts_model_name = st.selectbox("TTS-Modell", list(TTS_MODELS.keys()))
     tts_model = TTS_MODELS[tts_model_name]
@@ -270,18 +258,17 @@ with st.sidebar:
         voice_id = dict(voices)[picked]
         used, limit = credits_info()
         if limit:
-            rest = limit - used
-            st.caption(f"Zeichen heute/Monat: {used:,} / {limit:,} (restlich: {rest:,})")
+            st.caption(f"Zeichen: {used:,} / {limit:,} (restlich: {limit-used:,})")
     except Exception as e:
-        voices, voice_id = [], None
+        voices, voice_id, used, limit = [], None, 0, None
         st.error(f"ElevenLabs-Verbindung prüfen: {e}")
 
 # ---------------- Hauptbereich ----------------
-st.title("📖 Vorlesezeit-Werkbank v1.0")
-st.caption("Text → Regie-Tags → KI-Check → fertige MP3/M4A für den Prototyp & R2")
+st.title("📖 Vorlesezeit-Werkbank v1.1")
+st.caption("Text → Regie-Tags → KI-Check → fertige MP3/M4A für Prototyp & R2")
 
 st.subheader("1 · Geschichte")
-titel = st.text_input("Titel", value=st.session_state.text_raw and "" or "")
+titel = st.text_input("Titel", key="titel")
 datei = st.file_uploader("…oder .txt hochladen", type=["txt"])
 if datei is not None:
     st.session_state.text_raw = datei.getvalue().decode("utf-8")
@@ -316,8 +303,9 @@ if st.button("🛡️ Prüfen", disabled=not st.session_state.text_raw):
 b = st.session_state.bericht
 if b:
     ok = b.get("kindgerecht", False)
+    alt = b.get("empfohlenes_alter", ["?", "?"])
     st.markdown(f"**Prüfergebnis:** {'🟢 kindgerecht' if ok else '🔴 bedenken'} · "
-                f"empfohlen {b.get('empfohlenes_alter', ['?','?'])[0]}–{b.get('empfohlenes_alter', ['?','?'])[1]} Jahre · "
+                f"empfohlen {alt[0]}–{alt[1]} Jahre · "
                 f"schlafgeeignet: {'ja ✅' if b.get('schlafgeeignet') else 'nein ⚠️'}")
     st.info(b.get("zusammenfassung", ""))
     if b.get("szenen"):
@@ -326,7 +314,8 @@ if b:
             min_pos = round(s.get("anteil", 0) * est_minutes(st.session_state.text_raw))
             icon = {1: "🟡", 2: "🟠", 3: "🔴"}.get(s.get("stufe", 1), "⚪")
             aufg = "aufgelöst ✅" if s.get("aufgeloest") else "**UNAUFGELOST** ⚠️"
-            st.markdown(f"- {icon} ab ~Min {min_pos}: **{s.get('kategorie','?')}** (Stufe {s.get('stufe','?')}, {aufg}) – {s.get('beschreibung','')}")
+            st.markdown(f"- {icon} ab ~Min {min_pos}: **{s.get('kategorie','?')}** "
+                        f"(Stufe {s.get('stufe','?')}, {aufg}) – {s.get('beschreibung','')}")
     if b.get("gespraechskarten"):
         st.markdown("**Gesprächskarten:** " + " · ".join(b["gespraechskarten"]))
     if b.get("fussnote"):
@@ -336,12 +325,14 @@ st.subheader("4 · TTS erzeugen")
 if st.button("🎙️ Stimme generieren", disabled=(not st.session_state.tagged or not voice_id)):
     laenge = len(st.session_state.tagged)
     if limit and laenge > (limit - used):
-        st.error(f"Nicht genug Zeichen übrig: {laenge:,} gebraucht, {limit-used:,} übrig. Morgen weiter oder Modell-Upgrade.")
+        st.error(f"Nicht genug Zeichen übrig: {laenge:,} gebraucht, {limit-used:,} übrig. "
+                 f"Kleiner Text testen, morgen weiter oder Modell-Upgrade.")
     else:
         p = st.progress(0.0)
         try:
-            st.session_state.audio, st.session_state.mime = generate_audio(
+            st.session_state.audio = generate_audio(
                 voice_id, tts_model, st.session_state.tagged, export_fmt, p)
+            st.session_state.mime = "audio/mp4" if export_fmt == "m4a" else "audio/mpeg"
             st.success("Fertig! Unten anhören & herunterladen.")
         except Exception as e:
             st.error(str(e))
@@ -353,7 +344,9 @@ if st.session_state.audio:
                        file_name=f"{fname}.{ext}")
 
 if st.button("🗑️ Alles zurücksetzen"):
-    for k in ["text_raw", "tagged", "bericht", "audio"]:
-        st.session_state[k] = "" if k in ("text_raw", "tagged") else (None if k == "bericht" else None)
-    st.session_state["mime"] = "audio/mpeg"
+    st.session_state.text_raw = ""
+    st.session_state.tagged = ""
+    st.session_state.bericht = None
+    st.session_state.audio = None
+    st.session_state.mime = "audio/mpeg"
     st.rerun()
