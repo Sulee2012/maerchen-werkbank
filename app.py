@@ -65,7 +65,7 @@ def split_paragraph_chunks(text, max_len):
             final.append(cur2.strip())
     return final
 
-def groq_chat(model, system, user, temperature=0.7, max_tokens=8000):
+def groq_chat(system, user, model, temperature=0.7, max_tokens=8000):
     """Ein Groq-Aufruf mit Retry bei Free-Tier-Rate-Limits."""
     client = get_groq()
     last_err = None
