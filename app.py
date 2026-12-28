@@ -33,7 +33,33 @@ def get_groq():
 
 def get_el():
     return ElevenLabs(api_key=st.secrets["ELEVENLABS_API_KEY"])
+# ---------------- Dynamische Groq-Modellliste ----------------
+GROQ_EXCLUDE = ["whisper", "tts", "guard", "embed", "distil"]  # keine Chat-Modelle
 
+@st.cache_data(ttl=600)
+def list_groq_models():
+    """Lädt die aktuell verfügbaren Chat-Modelle aus deinem Groq-Konto."""
+    try:
+        resp = get_groq().models.list()
+        data = getattr(resp, "data", resp)
+        ids = []
+        for m in data:
+            mid = getattr(m, "id", str(m))
+            if not any(x in mid.lower() for x in GROQ_EXCLUDE):
+                ids.append(mid)
+        return sorted(ids)
+    except Exception:
+        return []
+
+def pick_default_model(ids):
+    """Bevorzugt starke Allround-Modelle für deutschen Text."""
+    prefs = ["llama-3.3-70b", "llama-4-maverick", "llama-4-scout",
+             "gpt-oss-120b", "kimi-k2", "llama-4", "gpt-oss"]
+    for p in prefs:
+        for mid in ids:
+            if p in mid.lower():
+                return mid
+    return ids[0] if ids else "openai/gpt-oss-120b"with st.sidebar:
 # ---------------- Hilfsfunktionen ----------------
 def est_minutes(text):
     return max(1, round(len(text) / CHARS_PER_MINUTE))
@@ -222,7 +248,16 @@ for key, default in {"text_raw": "", "tagged": "", "bericht": None,
 # ---------------- Sidebar ----------------
 with st.sidebar:
     st.header("⚙️ Einstellungen")
-    groq_model = st.selectbox("Groq-Modell (Autor/Regie/Check)", GROQ_MODELS)
+    model_ids = list_groq_models()
+    if model_ids:
+        d = pick_default_model(model_ids)
+        order = [d] + [m for m in model_ids if m != d]
+        groq_model = st.selectbox("Groq-Modell (Autor/Regie/Check)", order,
+                                  help="Automatisch aus deinem Groq-Konto geladen")
+    else:
+        groq_model = st.selectbox("Groq-Modell (Autor/Regie/Check)",
+                                  ["openai/gpt-oss-120b"])
+        st.warning("Modellliste nicht ladbar – Fallback aktiv. Prüfe GROQ_API_KEY.")
     tts_model_name = st.selectbox("TTS-Modell", list(TTS_MODELS.keys()))
     tts_model = TTS_MODELS[tts_model_name]
     export_fmt = st.radio("Exportformat", ["mp3", "m4a"],
