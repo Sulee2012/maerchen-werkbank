@@ -1,13 +1,18 @@
 # ============================================================
-# Vorlesezeit-Werkbank v1.2
+# Vorlesezeit-Werkbank v1.3
 # Band-Logik · Diff-Übernahme · Kapitel · manifest.json · Bilder
-# ACHTUNG: Datei besteht aus TEIL 1 + TEIL 2 – erst nach beiden committen!
+# NEU v1.3: TTS-Engine edge-tts (Standard, kostenlos, ohne Keys) /
+#           ElevenLabs optional · [pause] -> echte Stille bei
+#           Nicht-Tag-Engines · manifest: tts_engine + stimme
+# ACHTUNG: Datei besteht aus TEIL 1 + TEIL 2 + TEIL 3 – erst nach
+#          allen dreien committen!
 # ============================================================
-import io, json, re, time, difflib, hashlib, zipfile
+import io, json, re, time, difflib, hashlib, zipfile, asyncio
 from datetime import datetime
 import streamlit as st
 from groq import Groq
 from elevenlabs.client import ElevenLabs
+import edge_tts
 from pydub import AudioSegment
 from pydub.effects import normalize
 from PIL import Image
@@ -21,11 +26,26 @@ BANDEN = {
     "8+":  {"label": "ab 8 Jahren", "range": (8, 99)},
 }
 GROQ_FALLBACK = ["openai/gpt-oss-120b"]
+TTS_ENGINES = {
+    "edge-tts (kostenlos, Standard)": "edge",
+    "ElevenLabs (Premium, mit Tags)": "elevenlabs",
+}
 TTS_MODELS = {"Eleven v3 (expressiv, mit Tags)": "eleven_v3",
-              "Multilingual v2 (stabil, ohne Tags)": "eleven_multilingual_v2"}
+              "Multilingual v2 (ohne Tag-Support)": "eleven_multilingual_v2"}
+EDGE_VOICES = {
+    "Katja – weiblich, warm": "de-DE-KatjaNeural",
+    "Seraphina – weiblich, weich": "de-DE-SeraphinaMultilingual",
+    "Amala – weiblich, klar": "de-DE-AmalaNeural",
+    "Conrad – männlich, ruhig": "de-DE-ConradNeural",
+    "Killian – männlich, frisch": "de-DE-KillianNeural",
+    "Florian – männlich, warm": "de-DE-FlorianMultilingual",
+}
 ERLAUBTE_TAGS = ["[pause]", "[whispers]", "[excited]", "[sad]", "[angry]",
                  "[laughs]", "[sighs]", "[suspenseful]", "[curious]"]
 TAG_RE = re.compile(r"^\[(?:pause|whispers|excited|sad|angry|laughs|sighs|suspenseful|curious)\]$")
+OTHER_TAGS_RE = re.compile(
+    r"\[(?:whispers|excited|sad|angry|laughs|sighs|suspenseful|curious)\]", re.I)
+PAUSE_MS = 600          # [pause] -> echte Stille bei Nicht-Tag-Engines
 CHARS_PER_MINUTE = 900
 CHUNK_GROQ = 5000
 CHUNK_TTS = 2500
@@ -154,6 +174,7 @@ def regie_pass(text, band, model, progress=None):
             time.sleep(3)
     return "\n\n".join(out)
 
+# === ENDE TEIL 1/3 ===
 # ---------------- KI-Check (Prüfkatalog v1, JSON-Zwangsmodus) ----------------
 CHECK_SYSTEM = (
     "Du bist eine deutsche Medienpädagogik-Redaktion und prüfst Märchen-Texte auf Kindsgerechtigkeit. "
@@ -202,7 +223,7 @@ def ki_check(text, model):
         bericht.setdefault("szenen", [])
         bericht.setdefault("gespraechskarten", [])
         return bericht
-    except Exception as e:
+    except Exception:
         raise RuntimeError(f"Check fehlgeschlagen ({last_err}).")
 
 # ---------------- Diff-Engine (token-basiert, whitespace-erhaltend) ----------------
@@ -272,14 +293,22 @@ def split_chapters(text):
 
 # ---------------- Bilder ----------------
 def compress_image(data, max_w=1200, q=85):
-    img = Image.open(io.BytesIO(data)).convert("RGB")
+    img = Image.open(io.BytesIO(data))
+    # FIX v1.3: Transparenz -> weißer Hintergrund statt Schwarz
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        img = img.convert("RGBA")
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.split()[-1])
+        img = bg
+    else:
+        img = img.convert("RGB")
     if img.width > max_w:
         img = img.resize((max_w, max(1, int(img.height * max_w / img.width))))
     out = io.BytesIO()
     img.save(out, "JPEG", quality=q, optimize=True)
     return out.getvalue()
 
-# ---------------- ElevenLabs ----------------
+# ---------------- TTS · ElevenLabs (optional) ----------------
 def list_voices():
     resp = get_el().voices.get_all()
     voices = getattr(resp, "voices", resp)
@@ -306,9 +335,9 @@ def _join(segs, silence_ms):
         out = out + sil + s
     return out
 
-def generate_chapter(voice_id, model_id, ch_text):
-    chunks = split_paragraph_chunks(ch_text, CHUNK_TTS)
-    segs = []
+def _tts_pieces_eleven(voice_id, model_id, text):
+    chunks = split_paragraph_chunks(text, CHUNK_TTS)
+    pieces = []
     for ch in chunks:
         data = None
         for attempt in range(3):
@@ -319,17 +348,93 @@ def generate_chapter(voice_id, model_id, ch_text):
                 if attempt == 2:
                     raise
                 time.sleep(20 * (attempt + 1))
-        segs.append(AudioSegment.from_file(io.BytesIO(data), format="mp3"))
+        pieces.append(AudioSegment.from_file(io.BytesIO(data), format="mp3"))
         time.sleep(1.2)
-    full = segs[0] if len(segs) == 1 else _join(segs, 300)
+    return pieces
+
+# ---------------- TTS · edge-tts (NEU v1.3: Standard, kostenlos, ohne Keys) ----------------
+async def _edge_stream(text, voice, rate):
+    com = edge_tts.Communicate(text, voice=voice, rate=rate)
+    buf = io.BytesIO()
+    async for chunk in com.stream():
+        if chunk["type"] == "audio":
+            buf.write(chunk["data"])
+    return buf.getvalue()
+
+def _run_async(coro):
+    """asyncio.run mit Fallback, falls im Thread schon ein Event-Loop läuft."""
+    try:
+        return asyncio.run(coro)
+    except RuntimeError as e:
+        if "running event loop" not in str(e):
+            raise
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+def edge_tts_bytes(text, voice, rate):
+    last_err = None
+    for attempt in range(3):
+        try:
+            return _run_async(_edge_stream(text, voice, rate))
+        except Exception as e:
+            last_err = e
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"edge-tts fehlgeschlagen: {last_err}")
+
+def _tts_pieces_edge(text, voice, rate):
+    return [AudioSegment.from_file(io.BytesIO(edge_tts_bytes(text, voice, rate)),
+                                   format="mp3")]
+
+# ---------------- Tag-Regel für Nicht-Tag-Engines (NEU v1.3) ----------------
+def split_pause_segments(text):
+    """Zerlegt Text an [pause]-Marken; entfernt alle anderen Tags.
+    Nur für Engines OHNE Tag-Support (edge-tts, Multilingual v2)."""
+    parts = re.split(r"\[\s*pause\s*\]", text, flags=re.I)
+    out = []
+    for p in parts:
+        p = OTHER_TAGS_RE.sub(" ", p)
+        p = re.sub(r"\s+", " ", p).strip()
+        if p:
+            out.append(p)
+    return out
+
+# ---------------- Kapitel generieren (Engine-Dispatch, v1.3) ----------------
+def generate_chapter(voice_id, model_id, ch_text, engine="elevenlabs",
+                     edge_voice=None, edge_rate="+0%"):
+    """Ein Kapitel als AudioSegment.
+    elevenlabs + eleven_v3: Tag-Engine -> Text (mit Tags) 1:1 wie in v1.2.
+    elevenlabs + Multilingual v2 / edge-tts: [pause] -> echte Stille (PAUSE_MS),
+        alle anderen Tags werden entfernt."""
+    if engine == "elevenlabs" and model_id == "eleven_v3":
+        pieces = _tts_pieces_eleven(voice_id, model_id, ch_text)
+        full = pieces[0] if len(pieces) == 1 else _join(pieces, 300)
+        return normalize(full.set_channels(1))
+    parts = split_pause_segments(ch_text)
+    if not parts:
+        raise RuntimeError("Kapitel enthält nach Tag-Bereinigung keinen sprechbaren Text.")
+    segs = []
+    for i, part in enumerate(parts):
+        if engine == "edge":
+            pieces = _tts_pieces_edge(part, edge_voice, edge_rate)
+        else:
+            pieces = _tts_pieces_eleven(voice_id, model_id, part)
+        segs.append(pieces[0] if len(pieces) == 1 else _join(pieces, 300))
+        if i < len(parts) - 1:
+            segs.append(AudioSegment.silent(duration=PAUSE_MS))
+    full = segs[0] if len(segs) == 1 else _join(segs, 0)
     return normalize(full.set_channels(1))
 
-def generate_all(voice_id, model_id, chapters, fmt="mp3", progress=None):
+def generate_all(voice_id, model_id, chapters, fmt="mp3", progress=None,
+                 engine="elevenlabs", edge_voice=None, edge_rate="+0%"):
     """Erzeugt je Kapitel eine Datei + die Gesamt-Datei. Rückgabe:
-    (chapter_files=[(name, bytes)], full_bytes, durations=[sek])"""
+    (chapter_files=[(name, bytes)], full_bytes, full_name, durations=[sek])"""
     chapter_segs, total = [], len(chapters)
     for i, (titel, body) in enumerate(chapters):
-        seg = generate_chapter(voice_id, model_id, body)
+        seg = generate_chapter(voice_id, model_id, body, engine=engine,
+                               edge_voice=edge_voice, edge_rate=edge_rate)
         chapter_segs.append(seg)
         if progress:
             progress.progress((i + 1) / total, text=f"Kapitel {i+1}/{total}: {titel[:40]}")
@@ -348,15 +453,18 @@ def generate_all(voice_id, model_id, chapters, fmt="mp3", progress=None):
     durations = [len(s) / 1000 for s in chapter_segs]
     return chapter_files, export(merged), full_name, durations
 
+# === ENDE TEIL 2/3 ===
 # ---------------- Manifest & ZIP ----------------
 def build_manifest(titel, band, bericht, chapters, chapter_files, full_name,
-                   durations, images):
+                   durations, images, tts_engine="unbekannt", stimme=""):
     slug = re.sub(r"[^\w-]", "", (titel or "maerchen").lower().strip().replace(" ", "_"))[:40] or "maerchen"
     return {
-        "schema": "vorlesezeit/v1",
+        "schema": "vorlesezeit/v1.3",
         "id": f"{slug}_{datetime.now().strftime('%Y%m%d')}",
         "titel": titel or "Ohne Titel",
         "band": band,
+        "tts_engine": tts_engine,      # NEU v1.3
+        "stimme": stimme,              # NEU v1.3
         "empfohlenes_alter": (bericht or {}).get("empfohlenes_alter",
                                                  list(BANDEN[band]["range"])),
         "schlafgeeignet": (bericht or {}).get("schlafgeeignet", True),
@@ -383,8 +491,9 @@ def build_zip(manifest, chapter_files, images, full_name, full_bytes):
         for n, data in images:
             z.writestr(f"bilder/{n}", data)
     return buf.getvalue()
-    # ============================================================
-# TEIL 2/2 – UI der Vorlesezeit-Werkbank v1.2
+
+# ============================================================
+# TEIL 3/3 – UI der Vorlesezeit-Werkbank v1.3
 # ============================================================
 
 # ---------------- Session-State ----------------
@@ -416,26 +525,48 @@ with st.sidebar:
     else:
         groq_model = st.selectbox("Groq-Modell (Autor/Regie/Check)", GROQ_FALLBACK)
         st.warning("Modellliste nicht ladbar – Fallback aktiv. Prüfe GROQ_API_KEY.")
-    tts_model_name = st.selectbox("TTS-Modell", list(TTS_MODELS.keys()))
-    tts_model = TTS_MODELS[tts_model_name]
+
+    # NEU v1.3: TTS-Engine-Auswahl (edge = Standard, läuft ganz ohne Keys)
+    tts_engine_name = st.selectbox("TTS-Engine", list(TTS_ENGINES.keys()),
+                                   help="edge-tts: kostenlos, keine Keys, keine Flags · "
+                                        "ElevenLabs: Premium (eleven_v3 mit Tag-Support)")
+    tts_engine = TTS_ENGINES[tts_engine_name]
+
+    voice_label, voice_id, used, limit = "", None, None, None
+    edge_voice_id, edge_rate, tts_model = None, "+0%", "eleven_v3"
+    if tts_engine == "edge":
+        edge_name = st.selectbox("Stimme (edge-tts)", list(EDGE_VOICES.keys()))
+        edge_voice_id = EDGE_VOICES[edge_name]
+        voice_label = edge_voice_id
+        rate_pct = st.slider("Sprechtempo (%)", -20, 10, 0, 1,
+                             help="Negativ = langsamer (schön fürs Vorlesen), positiv = schneller")
+        edge_rate = f"{rate_pct:+d}%"
+        st.caption("✅ Läuft komplett kostenlos – keine API-Keys, keine Credits, keine Flags.")
+    else:
+        tts_model_name = st.selectbox("ElevenLabs-Modell", list(TTS_MODELS.keys()),
+                                      help="v3 interpretiert Audio-Tags · v2 nicht "
+                                           "([pause] wird bei v2 zur Stille, Rest-Tags entfallen)")
+        tts_model = TTS_MODELS[tts_model_name]
+        try:
+            voices = list_voices()
+            names = [n for n, _ in voices]
+            picked = st.selectbox("Stimme", names)
+            voice_id = dict(voices)[picked]
+            voice_label = picked
+            used, limit = credits_info()
+            if limit:
+                st.caption(f"Zeichen: {used:,} / {limit:,} (restlich: {limit - used:,})")
+        except Exception as e:
+            voices, voice_id, used, limit = [], None, None, None
+            st.error(f"ElevenLabs-Verbindung prüfen: {e}")
+
     export_fmt = st.radio("Exportformat (Gesamtaudio)", ["mp3", "m4a"],
                           help="mp3 = kompatibel · m4a = kleiner (Kapitel immer mp3)")
     st.divider()
-    try:
-        voices = list_voices()
-        names = [n for n, _ in voices]
-        picked = st.selectbox("Stimme", names)
-        voice_id = dict(voices)[picked]
-        used, limit = credits_info()
-        if limit:
-            st.caption(f"Zeichen: {used:,} / {limit:,} (restlich: {limit - used:,})")
-    except Exception as e:
-        voices, voice_id, used, limit = [], None, 0, None
-        st.error(f"ElevenLabs-Verbindung prüfen: {e}")
     st.caption("📖 Vorlesezeit-Werkbank · Mensch + KI · Keys bleiben in den Secrets")
 
 # ---------------- Hauptbereich ----------------
-st.title("📖 Vorlesezeit-Werkbank v1.2")
+st.title("📖 Vorlesezeit-Werkbank v1.3")
 st.caption("Upload → Band → Regie → Diff-Entscheidung → Check → Kapitel-Audio → manifest.json")
 
 # ---------------- 1 · Geschichte & Band ----------------
@@ -471,7 +602,6 @@ if st.button("🎬 Regie laufen lassen", disabled=not st.session_state.text_raw)
             st.session_state.text_raw.encode()).hexdigest()
         a, b, ops, changes = diff_changes(st.session_state.text_raw, st.session_state.tagged)
         st.session_state.diff = {"a": a, "b": b, "ops": ops, "changes": changes}
-        st.session_state.decisions = {c["idx"]: default_decision(band, c) for c in changes}
         st.session_state.text_final = ""
         st.session_state.bericht = None
         st.session_state.audio_chapters = None
@@ -608,10 +738,12 @@ if st.session_state.images:
 
 # ---------------- 6 · TTS ----------------
 st.subheader("6 · TTS erzeugen")
+edge_ok = (tts_engine == "edge" and edge_voice_id)
+el_ok = (tts_engine == "elevenlabs" and voice_id)
 if st.button("🎙️ Kapitel & Gesamtaudio generieren",
-             disabled=(not text_final or not voice_id), type="primary"):
+             disabled=(not text_final or not (edge_ok or el_ok)), type="primary"):
     chars_final = len(text_final)
-    if limit and chars_final > (limit - used):
+    if tts_engine == "elevenlabs" and limit and chars_final > (limit - used):
         st.error(f"Nicht genug Zeichen übrig: {chars_final:,} gebraucht, "
                  f"{limit - used:,} übrig. Kleiner Text testen oder später weiter.")
     else:
@@ -622,10 +754,12 @@ if st.button("🎙️ Kapitel & Gesamtaudio generieren",
             p = st.progress(0.0)
             try:
                 chapter_files, full, full_name, durations = generate_all(
-                    voice_id, tts_model, chapters, export_fmt, p)
+                    voice_id, tts_model, chapters, export_fmt, p,
+                    engine=tts_engine, edge_voice=edge_voice_id, edge_rate=edge_rate)
                 manifest = build_manifest(titel, band, st.session_state.get("bericht"),
                                           chapters, chapter_files, full_name, durations,
-                                          st.session_state.get("images", []))
+                                          st.session_state.get("images", []),
+                                          tts_engine=tts_engine, stimme=voice_label)
                 zipb = build_zip(manifest, chapter_files,
                                  st.session_state.get("images", []), full_name, full)
                 st.session_state.audio_chapters = chapter_files
@@ -634,7 +768,8 @@ if st.button("🎙️ Kapitel & Gesamtaudio generieren",
                 st.session_state.durations = durations
                 st.session_state.manifest = manifest
                 st.session_state.zip_bytes = zipb
-                st.success(f"Fertig! {len(chapters)} Kapitel · Gesamtdauer ~{fmt_dur(sum(durations))}")
+                st.success(f"Fertig! {len(chapters)} Kapitel · {tts_engine_name} · "
+                           f"Gesamtdauer ~{fmt_dur(sum(durations))}")
             except Exception as e:
                 st.error(str(e))
 
@@ -642,6 +777,8 @@ full_audio = st.session_state.get("full_audio")
 if full_audio:
     st.audio(full_audio, format="audio/mp4" if export_fmt == "m4a" else "audio/mpeg")
     manifest = st.session_state.get("manifest") or {}
+    st.caption(f"🎧 Engine: {manifest.get('tts_engine', '?')} · "
+               f"Stimme: {manifest.get('stimme', '?')}")
     if manifest.get("kapitel"):
         st.markdown("**Kapitel:** " + " · ".join(
             f"{c['nr']}. {c['titel']} ({fmt_dur(c['sekunden'])})" for c in manifest["kapitel"]))
@@ -666,6 +803,10 @@ if full_audio:
 
 # ---------------- Reset ----------------
 if st.button("🗑️ Alles zurücksetzen"):
+    # FIX v1.3: auch die Checkbox-Keys aus Schritt 3 aufräumen
+    for k in list(st.session_state.keys()):
+        if k.startswith("chg_"):
+            st.session_state.pop(k, None)
     for k in ["text_raw", "titel", "band_at_regie", "regie_sig", "tagged", "diff",
               "text_final", "check_sig", "bericht", "images", "img_sig",
               "audio_chapters", "full_audio", "full_name", "durations",
