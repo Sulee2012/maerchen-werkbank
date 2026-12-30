@@ -1,13 +1,16 @@
 # ============================================================
-# Vorlesezeit-Werkbank v1.3
-# Band-Logik · Diff-Übernahme · Kapitel · manifest.json · Bilder
-# NEU v1.3: TTS-Engine edge-tts (Standard, kostenlos, ohne Keys) /
-#           ElevenLabs optional · [pause] -> echte Stille bei
-#           Nicht-Tag-Engines · manifest: tts_engine + stimme
-# ACHTUNG: Datei besteht aus TEIL 1 + TEIL 2 + TEIL 3 – erst nach
-#          allen dreien committen!
+# Vorlesezeit-Werkbank v1.4
+# NEU v1.4: Wikisource-Loader (katalogbasiert, verifiziert) ·
+#           Datei-Wächter (.docx/.pdf/.rtf/Kodierung/Kästchen) ·
+#           Bild-Standard 1:1 1024×1024 (skalieren+padden, nie
+#           croppen/upscalern) · Bild-Vorschau + Positionen (b) ·
+#           Bilderbuch-Vorschau · manifest: bilder[].position
+# ACHTUNG: Datei besteht aus TEIL 1 + TEIL 2 + TEIL 3 + TEIL 4 –
+#          erst nach allen vieren committen! ERST requirements.txt
+#          erweitern (+python-docx, +pypdf), DANN deployen!
 # ============================================================
-import io, json, re, time, difflib, hashlib, zipfile, asyncio
+import io, json, re, time, difflib, hashlib, zipfile, asyncio, unicodedata
+import urllib.request, urllib.parse
 from datetime import datetime
 import streamlit as st
 from groq import Groq
@@ -16,6 +19,8 @@ import edge_tts
 from pydub import AudioSegment
 from pydub.effects import normalize
 from PIL import Image
+from docx import Document      # NEU v1.4 (python-docx — requirements!)
+from pypdf import PdfReader    # NEU v1.4 (pypdf — requirements!)
 
 st.set_page_config(page_title="Vorlesezeit-Werkbank", page_icon="📖", layout="wide")
 
@@ -45,11 +50,50 @@ ERLAUBTE_TAGS = ["[pause]", "[whispers]", "[excited]", "[sad]", "[angry]",
 TAG_RE = re.compile(r"^\[(?:pause|whispers|excited|sad|angry|laughs|sighs|suspenseful|curious)\]$")
 OTHER_TAGS_RE = re.compile(
     r"\[(?:whispers|excited|sad|angry|laughs|sighs|suspenseful|curious)\]", re.I)
-PAUSE_MS = 600          # [pause] -> echte Stille bei Nicht-Tag-Engines
+PAUSE_MS = 600
 CHARS_PER_MINUTE = 900
 CHUNK_GROQ = 5000
 CHUNK_TTS = 2500
 GROQ_EXCLUDE = ["whisper", "tts", "guard", "embed", "distil"]
+
+# NEU v1.4: Bild-Standard (abgenickt) — 1:1 · 1024×1024 · skalieren+padden
+IMG_STD = 1024
+
+# NEU v1.4: Wikisource (offizielle MediaWiki-API von de.wikisource.org)
+WIKISOURCE_API = "https://de.wikisource.org/w/api.php"
+WIKI_HEADERS = {"User-Agent": "Vorlesezeit-Werkbank/1.4 (kostenloses Kinder-Hoerprojekt)"}
+WIKI_KATALOG = [
+    {"label": "Rotkäppchen", "autor": "Brüder Grimm", "band": "6-8",
+     "page": "Rotkäppchen",
+     "desc": "Wolf im Großmuttersbett — und der Jäger, der alles wieder gut macht."},
+    {"label": "Hänsel und Gretel", "autor": "Brüder Grimm", "band": "6-8",
+     "page": "Hänsel und Gretel",
+     "desc": "Knusperhaus, Hexe, Mut und findige Kinder."},
+    {"label": "Sterntaler", "autor": "Brüder Grimm", "band": "3-5",
+     "page": "Sterntaler",
+     "desc": "Ein gutes Herz und der Himmel, der es belohnt. Kurz — für die Kleinsten."},
+    {"label": "Frau Holle", "autor": "Brüder Grimm", "band": "6-8",
+     "page": "Frau Holle",
+     "desc": "Goldmarie und Pechmarie — Fleiß wird belohnt."},
+    {"label": "Die Bremer Stadtmusikanten", "autor": "Brüder Grimm", "band": "6-8",
+     "page": "Die Bremer Stadtmusikanten",
+     "desc": "Vier Tiere, ein Räuberhaus, ein lauter Sieg."},
+    {"label": "Aschenputtel", "autor": "Brüder Grimm", "band": "6-8",
+     "page": "Aschenputtel",
+     "desc": "Der Klassiker — mit Taubenhilfe statt Glaskugel-Zauber."},
+    {"label": "Schneewittchen", "autor": "Brüder Grimm", "band": "6-8",
+     "page": "Schneewittchen",
+     "desc": "Spiegel, Zwerge, Apfel — und das glückliche Ende."},
+    {"label": "Rumpelstilzchen", "autor": "Brüder Grimm", "band": "6-8",
+     "page": "Rumpelstilzchen",
+     "desc": "Ein Name, der alles entscheidet."},
+    {"label": "Rapunzel", "autor": "Brüder Grimm", "band": "6-8",
+     "page": "Rapunzel",
+     "desc": "Lange Haare, hoher Turm, Wiederfinden."},
+    {"label": "Der Wolf und die sieben Geißlein", "autor": "Brüder Grimm", "band": "6-8",
+     "page": "Der Wolf und die sieben Geißlein",
+     "desc": "Tür öffnen, Wolf schlauchen — Geschwisterpower."},
+]
 
 # ---------------- Clients & Modellliste ----------------
 def get_groq():
@@ -136,6 +180,148 @@ def groq_chat(system, user, model, temperature=0.7, max_tokens=8000):
             time.sleep(15 * (attempt + 1))
     raise RuntimeError(f"Groq-Aufruf fehlgeschlagen: {last_err}")
 
+# ---------------- Wikisource-Loader (NEU v1.4) ----------------
+def wiki_api(params):
+    """Ein Aufruf der offiziellen de.wikisource-API (stdlib, kein Key, 0 €)."""
+    base = {"format": "json", "action": "query"}
+    base.update(params)
+    url = WIKISOURCE_API + "?" + urllib.parse.urlencode(base)
+    req = urllib.request.Request(url, headers=WIKI_HEADERS)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def wiki_katalog_verifizieren():
+    """Prüft den Katalog gegen die API — tote Einträge fliegen raus.
+    Fällt die API aus, kommt eine leere Liste (Upload bleibt verfügbar)."""
+    titles = "|".join(e["page"] for e in WIKI_KATALOG)
+    try:
+        data = wiki_api({"titles": titles, "redirects": 1, "prop": "info"})
+        q = data.get("query", {})
+        known = set(p.get("title", "") for p in q.get("pages", {}).values())
+        for r in q.get("redirects", []):          # Weiterleitungen zählen mit
+            known.add(r.get("to", ""))
+        return [e for e in WIKI_KATALOG if e["page"] in known]
+    except Exception:
+        return []
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def wiki_laden(page):
+    """Lädt einen Artikel als Klartext (offizielle TextExtracts-Schnittstelle)."""
+    data = wiki_api({"titles": page, "redirects": 1, "prop": "extracts",
+                     "explaintext": 1, "exsectionformat": "plain"})
+    pages = data.get("query", {}).get("pages", {})
+    for _, p in pages.items():
+        if "extract" in p and p["extract"].strip():
+            return wiki_putzpass(p["extract"])
+    raise RuntimeError("Wikisource: keine Textextraktion möglich (Seite leer?).")
+
+def wiki_putzpass(text):
+    """Entfernt Navigations-/Lizenz-/Kategorienreste; Absätze bleiben."""
+    skip = [
+        r"^←|^→",                                   # Pfeil-Navigation
+        r"^(Siehe auch|Weblinks|Einzelnachweise|Anmerkungen|Literatur|Quellen)\s*$",
+        r"^Kategorie:\s",
+        r"Lizenz|Public Domain|Gemeinfreiheit",
+        r"^\s*\d{1,4}\s*$",                         # reine Seitenzahlen
+    ]
+    out = []
+    for ln in text.splitlines():
+        if any(re.search(p, ln, re.I) for p in skip):
+            continue
+        out.append(ln)
+    text = "\n".join(out)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+# ---------------- Datei-Wächter (NEU v1.4) ----------------
+def waechter_pruefen(data):
+    """Schaut in die ersten Bytes und erkennt, was die Datei WIRKLICH ist.
+    Rückgabe: (kind, hinweis) — kind: 'txt' | 'docx' | 'pdf' | 'rtf'."""
+    if data[:4].startswith(b"PK\x03\x04"):
+        return "docx", "Das ist eine Word-Datei (.docx) — Text und eingebaute Bilder werden übernommen."
+    if data[:4].startswith(b"%PDF"):
+        return "pdf", "Das ist ein PDF — der Text wird extrahiert (Bilder aus PDFs kommen später)."
+    if data[:5].startswith(b"{\\rtf"):
+        return "rtf", "Das ist eine RTF-Datei — bitte als .docx oder .txt speichern und erneut hochladen."
+    return "txt", ""
+
+def decode_text(data):
+    """UTF-8 zuerst; sonst Windows-Kodierung automatisch (Word-'Nur Text').
+    Nicht-druckbare Restmarken ('Kästchen') werden still entfernt — Zähler zurück.
+    Rückgabe: (text, kodierung_hinweis, entfernte_zeichen)."""
+    text, kod = None, None
+    for enc in ("utf-8", "cp1252", "latin-1"):
+        try:
+            text = data.decode(enc)
+            kod = None if enc == "utf-8" else enc
+            break
+        except UnicodeDecodeError:
+            continue
+    clean, entfernt = [], 0
+    for ch in text:
+        if unicodedata.category(ch).startswith("C") and ch not in "\n\r\t":
+            entfernt += 1
+            continue
+        clean.append(ch)
+    return "".join(clean), kod, entfernt
+
+# ---------------- Import: .docx & .pdf (NEU v1.4) ----------------
+def docx_text_und_bilder(data):
+    """Word-Datei: Text (Absätze) + eingebettete Bilder in Dokumentreihenfolge.
+    Reihenfolge = r:embed-Verweise im Dokument (exakt die Reihenfolge im Text)."""
+    doc = Document(io.BytesIO(data))
+    paras = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+    text = "\n\n".join(paras)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        xml = z.read("word/document.xml").decode("utf-8", "ignore")
+        rids = re.findall(r'r:embed="(rId\d+)"', xml)
+    rels = doc.part.rels
+    bilder = []
+    for rid in rids:
+        rel = rels.get(rid)
+        if rel is not None and "image" in rel.reltype:
+            bilder.append(rel.target_part.blob)
+    return text, bilder
+
+def pdf_text(data):
+    """PDF: Text seitenweise + Putzpass (Silbentrennung am Zeilenende).
+    Gescannte PDFs (keine Schrift) bekommen eine ehrliche Meldung."""
+    r = PdfReader(io.BytesIO(data))
+    seiten = []
+    for pg in r.pages:
+        seiten.append((pg.extract_text() or "").strip())
+    text = "\n\n".join(s for s in seiten if s)
+    if not text.strip():
+        raise RuntimeError("Dieses PDF enthält keine Schrift — vermutlich gescannt. "
+                           "OCR kommt später, bitte .docx oder .txt nutzen.")
+    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text)   # "ge-\nschichtet" -> "geschichtet"
+    return text
+
+# ---------------- Bilder (Standard v1.4) ----------------
+def compress_image(data, std=IMG_STD, q=85):
+    """Bild-Standard (abgenickt): 1:1 · 1024×1024 · skalieren+padden ·
+    nie croppen, nie upscalern. Rückgabe: (jpeg_bytes, original_groesse)."""
+    img = Image.open(io.BytesIO(data))
+    orig = img.size
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        img = img.convert("RGBA")
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.split()[-1])
+        img = bg
+    else:
+        img = img.convert("RGB")
+    w, h = img.size
+    scale = min(1.0, std / max(w, h))     # nur verkleinern — NIE hochskalieren
+    if scale < 1.0:
+        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+    canvas = Image.new("RGB", (std, std), (255, 255, 255))
+    canvas.paste(img, ((std - img.width) // 2, (std - img.height) // 2))
+    out = io.BytesIO()
+    canvas.save(out, "JPEG", quality=q, optimize=True)
+    return out.getvalue(), orig
+
+# === ENDE TEIL 1/4 ===
 # ---------------- Regie (band-bewusst) ----------------
 def regie_system(band):
     if band == "3-5":
@@ -174,7 +360,6 @@ def regie_pass(text, band, model, progress=None):
             time.sleep(3)
     return "\n\n".join(out)
 
-# === ENDE TEIL 1/3 ===
 # ---------------- KI-Check (Prüfkatalog v1, JSON-Zwangsmodus) ----------------
 CHECK_SYSTEM = (
     "Du bist eine deutsche Medienpädagogik-Redaktion und prüfst Märchen-Texte auf Kindsgerechtigkeit. "
@@ -291,23 +476,7 @@ def split_chapters(text):
         out[0][1] = (pre + "\n\n" + out[0][1]).strip()
     return [(t, b) for t, b in out if b]
 
-# ---------------- Bilder ----------------
-def compress_image(data, max_w=1200, q=85):
-    img = Image.open(io.BytesIO(data))
-    # FIX v1.3: Transparenz -> weißer Hintergrund statt Schwarz
-    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-        img = img.convert("RGBA")
-        bg = Image.new("RGB", img.size, (255, 255, 255))
-        bg.paste(img, mask=img.split()[-1])
-        img = bg
-    else:
-        img = img.convert("RGB")
-    if img.width > max_w:
-        img = img.resize((max_w, max(1, int(img.height * max_w / img.width))))
-    out = io.BytesIO()
-    img.save(out, "JPEG", quality=q, optimize=True)
-    return out.getvalue()
-
+# === ENDE TEIL 2/4 ===
 # ---------------- TTS · ElevenLabs (optional) ----------------
 def list_voices():
     resp = get_el().voices.get_all()
@@ -352,7 +521,7 @@ def _tts_pieces_eleven(voice_id, model_id, text):
         time.sleep(1.2)
     return pieces
 
-# ---------------- TTS · edge-tts (NEU v1.3: Standard, kostenlos, ohne Keys) ----------------
+# ---------------- TTS · edge-tts (Standard, kostenlos, ohne Keys) ----------------
 async def _edge_stream(text, voice, rate):
     com = edge_tts.Communicate(text, voice=voice, rate=rate)
     buf = io.BytesIO()
@@ -388,7 +557,7 @@ def _tts_pieces_edge(text, voice, rate):
     return [AudioSegment.from_file(io.BytesIO(edge_tts_bytes(text, voice, rate)),
                                    format="mp3")]
 
-# ---------------- Tag-Regel für Nicht-Tag-Engines (NEU v1.3) ----------------
+# ---------------- Tag-Regel für Nicht-Tag-Engines ----------------
 def split_pause_segments(text):
     """Zerlegt Text an [pause]-Marken; entfernt alle anderen Tags.
     Nur für Engines OHNE Tag-Support (edge-tts, Multilingual v2)."""
@@ -401,7 +570,7 @@ def split_pause_segments(text):
             out.append(p)
     return out
 
-# ---------------- Kapitel generieren (Engine-Dispatch, v1.3) ----------------
+# ---------------- Kapitel generieren (Engine-Dispatch) ----------------
 def generate_chapter(voice_id, model_id, ch_text, engine="elevenlabs",
                      edge_voice=None, edge_rate="+0%"):
     """Ein Kapitel als AudioSegment.
@@ -453,18 +622,39 @@ def generate_all(voice_id, model_id, chapters, fmt="mp3", progress=None,
     durations = [len(s) / 1000 for s in chapter_segs]
     return chapter_files, export(merged), full_name, durations
 
-# === ENDE TEIL 2/3 ===
+# ---------------- Bildpositionen (NEU v1.4, Variante b) ----------------
+def bild_positionen(images):
+    """Variante b (abgenickt): liest die imgpos_-Slider-Keys aus Schritt 5.
+    Standard = gleichmäßig verteilt: Bild 1 von 3 -> 0.33, letztes -> 0.75.
+    Bilder hinken der Erzählung hinterher, laufen ihr nie voraus (Bilderbuch-Prinzip)."""
+    n = len(images)
+    out = []
+    for i in range(n):
+        default = round((i + 1) / max(1, n + 1), 2)
+        try:
+            pos = float(st.session_state.get(f"imgpos_{i}", default))
+        except (TypeError, ValueError):
+            pos = default
+        out.append(round(max(0.0, min(1.0, pos)), 2))
+    return out
+
 # ---------------- Manifest & ZIP ----------------
 def build_manifest(titel, band, bericht, chapters, chapter_files, full_name,
-                   durations, images, tts_engine="unbekannt", stimme=""):
+                   durations, images, tts_engine="unbekannt", stimme="",
+                   bild_pos=None):
     slug = re.sub(r"[^\w-]", "", (titel or "maerchen").lower().strip().replace(" ", "_"))[:40] or "maerchen"
+    # NEU v1.4: Positionen (Bilderbuch-Modell) — robust gegen kürzere Listen
+    n_b = len(images)
+    defaults = [round((i + 1) / (n_b + 1), 2) for i in range(n_b)]
+    pos = [float(bild_pos[i]) if (bild_pos and i < len(bild_pos)) else defaults[i]
+           for i in range(n_b)]
     return {
-        "schema": "vorlesezeit/v1.3",
+        "schema": "vorlesezeit/v1.4",
         "id": f"{slug}_{datetime.now().strftime('%Y%m%d')}",
         "titel": titel or "Ohne Titel",
         "band": band,
-        "tts_engine": tts_engine,      # NEU v1.3
-        "stimme": stimme,              # NEU v1.3
+        "tts_engine": tts_engine,      # v1.3
+        "stimme": stimme,              # v1.3
         "empfohlenes_alter": (bericht or {}).get("empfohlenes_alter",
                                                  list(BANDEN[band]["range"])),
         "schlafgeeignet": (bericht or {}).get("schlafgeeignet", True),
@@ -477,7 +667,8 @@ def build_manifest(titel, band, bericht, chapters, chapter_files, full_name,
                      "sekunden": int(durations[i])}
                     for i in range(min(len(chapters), len(chapter_files)))],
         "audio_gesamt": f"audio/{full_name}",
-        "bilder": [{"datei": f"bilder/{n}"} for n, _ in images],
+        "bilder": [{"datei": f"bilder/{n}", "position": pos[i]}    # NEU v1.4
+                   for i, (n, _) in enumerate(images)],
         "erstellt": datetime.now().isoformat(timespec="seconds"),
     }
 
@@ -492,15 +683,13 @@ def build_zip(manifest, chapter_files, images, full_name, full_bytes):
             z.writestr(f"bilder/{n}", data)
     return buf.getvalue()
 
-# ============================================================
-# TEIL 3/3 – UI der Vorlesezeit-Werkbank v1.3
-# ============================================================
-
+# === ENDE TEIL 3/4 ===
 # ---------------- Session-State ----------------
 for key, default in {"text_raw": "", "titel": "", "band": "6-8",
                      "band_at_regie": None, "regie_sig": None, "tagged": "",
                      "diff": None, "text_final": "", "check_sig": None,
                      "bericht": None, "images": [], "img_sig": None,
+                     "img_orig": [], "up_sig": None, "wiki_vorschau": None,
                      "audio_chapters": None, "full_audio": None,
                      "full_name": None, "durations": None,
                      "manifest": None, "zip_bytes": None}.items():
@@ -526,7 +715,6 @@ with st.sidebar:
         groq_model = st.selectbox("Groq-Modell (Autor/Regie/Check)", GROQ_FALLBACK)
         st.warning("Modellliste nicht ladbar – Fallback aktiv. Prüfe GROQ_API_KEY.")
 
-    # NEU v1.3: TTS-Engine-Auswahl (edge = Standard, läuft ganz ohne Keys)
     tts_engine_name = st.selectbox("TTS-Engine", list(TTS_ENGINES.keys()),
                                    help="edge-tts: kostenlos, keine Keys, keine Flags · "
                                         "ElevenLabs: Premium (eleven_v3 mit Tag-Support)")
@@ -566,16 +754,92 @@ with st.sidebar:
     st.caption("📖 Vorlesezeit-Werkbank · Mensch + KI · Keys bleiben in den Secrets")
 
 # ---------------- Hauptbereich ----------------
-st.title("📖 Vorlesezeit-Werkbank v1.3")
-st.caption("Upload → Band → Regie → Diff-Entscheidung → Check → Kapitel-Audio → manifest.json")
+st.title("📖 Vorlesezeit-Werkbank v1.4")
+st.caption("Wikisource/Upload → Band → Regie → Diff-Entscheidung → Check → Kapitel-Audio → manifest.json")
 
 # ---------------- 1 · Geschichte & Band ----------------
 st.subheader("1 · Geschichte & Ziel-Alter")
 titel = st.text_input("Titel", key="titel")
-datei = st.file_uploader("…oder .txt hochladen (Absätze mit Leerzeilen · Kapitel optional als '## Überschrift')",
-                         type=["txt"], key="story_file")
-if datei is not None:
-    st.session_state.text_raw = datei.getvalue().decode("utf-8")
+datei = st.file_uploader("…oder Datei hochladen (.txt · .docx · .pdf — Absätze mit Leerzeilen · "
+                         "Kapitel optional als '## Überschrift')",
+                         type=["txt", "docx", "pdf"], key="story_file")
+
+# NEU v1.4: Import nur bei Datei-WECHSEL (Sig = name+size) — Edits im Textfeld
+# überleben damit Reruns (wichtig, weil die Positions-Slider in Schritt 5 rerunen).
+if datei is not None and (datei.name, datei.size) != st.session_state.get("up_sig"):
+    st.session_state.up_sig = (datei.name, datei.size)
+    data = datei.getvalue()
+    kind, hinweis = waechter_pruefen(data)
+    if hinweis:
+        st.info(hinweis)
+    if kind == "txt":
+        text, kod, entfernt = decode_text(data)
+        st.session_state.text_raw = text
+        msgs = []
+        if kod:
+            msgs.append(f"Kodierung automatisch angepasst ({kod}).")
+        if entfernt:
+            msgs.append(f"{entfernt} nicht-druckbare Zeichen entfernt.")
+        if msgs:
+            st.caption(" · ".join(msgs))
+    elif kind == "docx":
+        try:
+            text, bild_daten = docx_text_und_bilder(data)
+            st.session_state.text_raw = text
+            imgs, origs = [], []
+            for i, b in enumerate(bild_daten):
+                d, o = compress_image(b)
+                imgs.append((f"docx_bild_{i+1:02d}.jpg", d))
+                origs.append(f"{o[0]}×{o[1]}")
+            st.session_state.images = imgs
+            st.session_state.img_orig = origs
+            st.session_state.img_sig = ()      # Uploader (leer) darf das NICHT überschreiben
+            for k in list(st.session_state.keys()):
+                if k.startswith("imgpos_"):
+                    st.session_state.pop(k, None)
+            st.success(f"Word-Import: {len(text):,} Zeichen · {len(imgs)} Bild(er) in Schritt 5.")
+        except Exception as e:
+            st.error(f"Word-Import fehlgeschlagen: {e}")
+    elif kind == "pdf":
+        try:
+            st.session_state.text_raw = pdf_text(data)
+            st.caption("PDF-Text übernommen.")
+        except Exception as e:
+            st.error(str(e))
+
+# NEU v1.4: Wikisource-Loader (katalogbasiert, verifiziert)
+with st.expander("📚 Geschichte aus Wikisource laden"):
+    katalog = wiki_katalog_verifizieren()
+    if not katalog:
+        st.caption("Wikisource gerade nicht erreichbar — der Upload funktioniert weiter.")
+    else:
+        opts = {f"{e['label']} · {e['autor']} · Vorschlag: Band {e['band']}": e for e in katalog}
+        wahl = st.selectbox("Katalog (vorab gegen die Wikisource-API verifiziert)", list(opts.keys()))
+        e = opts[wahl]
+        st.caption(e.get("desc", ""))
+        cW1, cW2 = st.columns(2)
+        if cW1.button("👀 Vorschau (erste Zeilen)", key="wiki_prev"):
+            with st.spinner("Wikisource liest …"):
+                try:
+                    t = wiki_laden(e["page"])
+                    st.session_state.wiki_vorschau = "\n".join(t.splitlines()[:12])
+                except Exception as ex:
+                    st.session_state.wiki_vorschau = None
+                    st.error(f"Laden fehlgeschlagen: {ex}")
+        if st.session_state.get("wiki_vorschau"):
+            st.code(st.session_state.wiki_vorschau)
+        if cW2.button("⬇️ Übernehmen in Schritt 1", key="wiki_take"):
+            with st.spinner("Wikisource liest …"):
+                try:
+                    t = wiki_laden(e["page"])
+                    st.session_state.text_raw = t
+                    st.session_state.band = e["band"]   # Band-Vorschlag wandert mit
+                    st.success(f"„{e['label']}“ übernommen ({len(t):,} Zeichen) · "
+                               f"Band-Vorschlag {e['band']} aktiv. Metazeilen ganz oben "
+                               "kannst du hier oder in Schritt 3b löschen.")
+                except Exception as ex:
+                    st.error(f"Laden fehlgeschlagen: {ex}")
+
 st.session_state.text_raw = st.text_area("Märchentext", value=st.session_state.text_raw,
                                          height=220)
 band = st.radio("🎯 Ziel-Alter (steuert Regie & Check)", options=list(BANDEN.keys()),
@@ -728,13 +992,39 @@ imgs_up = st.file_uploader("Bilder (JPEG/PNG/WebP) – Reihenfolge = Reihenfolge
                            accept_multiple_files=True, key="bilder_up")
 img_sig = tuple((f.name, f.size) for f in (imgs_up or []))
 if img_sig != st.session_state.get("img_sig"):
-    st.session_state.images = [(f.name.lower(), compress_image(f.getvalue()))
-                               for f in (imgs_up or [])]
+    st.session_state.images, st.session_state.img_orig = [], []
+    for f in (imgs_up or []):
+        d, o = compress_image(f.getvalue())          # Standard v1.4: 1024×1024, 1:1
+        st.session_state.images.append((f.name.lower(), d))
+        st.session_state.img_orig.append(f"{o[0]}×{o[1]}")
     st.session_state.img_sig = img_sig
-if st.session_state.images:
-    kb = sum(len(d) for _, d in st.session_state.images) // 1024
-    st.caption(f"{len(st.session_state.images)} Bild(er) aktiv, automatisch komprimiert "
-               f"(~{kb} KB gesamt).")
+    for k in list(st.session_state.keys()):          # NEU v1.4: Slider-Keys räumen
+        if k.startswith("imgpos_"):
+            st.session_state.pop(k, None)
+
+images_now = st.session_state.get("images", [])
+if images_now:
+    n = len(images_now)
+    kb = sum(len(d) for _, d in images_now) // 1024
+    st.caption(f"{n} Bild(er) aktiv · Bild-Standard: 1:1 · 1024×1024 "
+               "(skaliert + gepaddet, nie gecroppt, nie hochskaliert) · "
+               f"~{kb} KB gesamt.")
+    cols = st.columns(2)
+    grund = st.session_state.get("text_final") or st.session_state.get("text_raw") or ""
+    for i, ((name, d), orig) in enumerate(zip(images_now,
+                                              st.session_state.get("img_orig", []))):
+        with cols[i % 2]:
+            st.image(d, caption=f"Seite {i+1}: {name} · {orig} → 1024×1024")
+            default = round((i + 1) / (n + 1), 2)
+            st.slider(f"Position Bild {i+1} (Anteil der Geschichte, 0–1)",
+                      0.0, 1.0, default, 0.05, key=f"imgpos_{i}",
+                      help="Bilderbuch-Prinzip: das Bild erscheint, wo die Geschichte "
+                           "gerade liest (0.5 = Mitte). Das Bild hinkt der Erzählung "
+                           "hinterher, läuft ihr nie voraus.")
+            if grund:
+                pos_now = float(st.session_state.get(f"imgpos_{i}", default))
+                st.caption(f"≈ ab Min {max(1, round(pos_now * est_minutes(grund)))} "
+                           f"von ~{est_minutes(grund)} Min")
 
 # ---------------- 6 · TTS ----------------
 st.subheader("6 · TTS erzeugen")
@@ -759,7 +1049,9 @@ if st.button("🎙️ Kapitel & Gesamtaudio generieren",
                 manifest = build_manifest(titel, band, st.session_state.get("bericht"),
                                           chapters, chapter_files, full_name, durations,
                                           st.session_state.get("images", []),
-                                          tts_engine=tts_engine, stimme=voice_label)
+                                          tts_engine=tts_engine, stimme=voice_label,
+                                          bild_pos=bild_positionen(
+                                              st.session_state.get("images", [])))
                 zipb = build_zip(manifest, chapter_files,
                                  st.session_state.get("images", []), full_name, full)
                 st.session_state.audio_chapters = chapter_files
@@ -779,6 +1071,19 @@ if full_audio:
     manifest = st.session_state.get("manifest") or {}
     st.caption(f"🎧 Engine: {manifest.get('tts_engine', '?')} · "
                f"Stimme: {manifest.get('stimme', '?')}")
+
+    # NEU v1.4: Bilderbuch-Vorschau — Seite für Seite (Reihenfolge = Upload-Reihenfolge)
+    if st.session_state.get("images"):
+        with st.expander("📖 Bilderbuch-Vorschau — Seite für Seite", expanded=True):
+            seiten = st.columns(2)
+            n_b = len(st.session_state.images)
+            for i, (name, d) in enumerate(st.session_state.images):
+                with seiten[i % 2]:
+                    pos = float(st.session_state.get(
+                        f"imgpos_{i}", round((i + 1) / (n_b + 1), 2)))
+                    st.image(d, caption=f"Seite {i+1}: {name} · "
+                                        f"bei ~{int(round(pos * 100))} % der Geschichte")
+
     if manifest.get("kapitel"):
         st.markdown("**Kapitel:** " + " · ".join(
             f"{c['nr']}. {c['titel']} ({fmt_dur(c['sekunden'])})" for c in manifest["kapitel"]))
@@ -799,18 +1104,21 @@ if full_audio:
         for n, data in st.session_state.get("audio_chapters", []):
             st.download_button(f"⬇️ {n}", data, file_name=n, key=f"dl_{n}")
     st.caption("📦 Das ZIP enthält manifest.json + audio/ + bilder/ – exakt die Struktur "
-               "für R2 und die App. Herunterladen, bevor du die Seite schließt!")
+               "für R2 und die App (bilder[] trägt jetzt position). Herunterladen, "
+               "bevor du die Seite schließt!")
 
 # ---------------- Reset ----------------
 if st.button("🗑️ Alles zurücksetzen"):
-    # FIX v1.3: auch die Checkbox-Keys aus Schritt 3 aufräumen
     for k in list(st.session_state.keys()):
-        if k.startswith("chg_"):
+        if k.startswith("chg_") or k.startswith("imgpos_"):   # v1.3 + v1.4
             st.session_state.pop(k, None)
     for k in ["text_raw", "titel", "band_at_regie", "regie_sig", "tagged", "diff",
               "text_final", "check_sig", "bericht", "images", "img_sig",
+              "img_orig", "up_sig", "wiki_vorschau",
               "audio_chapters", "full_audio", "full_name", "durations",
               "manifest", "zip_bytes"]:
         st.session_state.pop(k, None)
+    st.session_state.pop("story_file", None)   # NEU v1.4: Uploads wirklich leeren
+    st.session_state.pop("bilder_up", None)
     st.session_state.band = "6-8"
     st.rerun()
